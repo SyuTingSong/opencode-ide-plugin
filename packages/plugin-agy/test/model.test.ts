@@ -74,4 +74,15 @@ describe("agy model", () => {
   test("refuses requests that are not the session's own turn", async () => {
     await expect(run(true, { [SESSION_HEADER]: "ses_1", [KIND_HEADER]: "title" })).rejects.toThrow("primary")
   })
+
+  test("a released session resumes in a new agy process", async () => {
+    const agy = make({ storage, directory: process.cwd(), command })
+    agents.push(agy)
+    const listener = { update: () => {}, permission: async () => ({ outcome: { outcome: "cancelled" as const } }) }
+    await agy.prompt("ses_2", "one", listener, new AbortController().signal)
+    await agy.release("ses_2")
+    const second = await agy.prompt("ses_2", "two", listener, new AbortController().signal)
+    expect(second.stopReason).toBe("end_turn")
+    expect(saved.get("acp-session:ses_2")).toBe("fake-0")
+  })
 })

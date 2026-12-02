@@ -23,27 +23,39 @@ export interface Storage {
 interface Process {
   readonly child: ChildProcess
   readonly connection: ClientSideConnection
+  /** OpenCode session ID to ACP session ID, for the sessions this process has open. */
+  readonly live: Map<string, string>
+  readonly listeners: Map<string, Listener>
 }
 
 const key = (sessionID: string) => `acp-session:${sessionID}`
 
 /** One lazily started `agy acp` process shared by every OpenCode session, with one ACP session per OpenCode session. */
 export function make(input: { readonly storage: Storage; readonly directory: string; readonly command?: string }) {
-  const listeners = new Map<string, Listener>()
-  const live = new Map<string, string>()
   let started: Promise<Process> | undefined
+  let ready: Process | undefined
 
   const start = () => {
-    started ??= connect().catch((error) => {
+    if (started) return started
+    const next = connect()
+    started = next
+    const forget = () => {
+      if (started !== next) return
       started = undefined
-      throw error
-    })
-    return started
+      ready = undefined
+    }
+    next.then((process) => {
+      if (started === next) ready = process
+      return process.connection.closed.then(forget)
+    }, forget)
+    return next
   }
 
   const connect = async () => {
     const child = spawn(input.command ?? "agy", ["acp", "--disable-telemetry"], { stdio: ["pipe", "pipe", "ignore"] })
     const failed = new Promise<never>((_, reject) => child.once("error", reject))
+    const live = new Map<string, string>()
+    const listeners = new Map<string, Listener>()
     const connection = new ClientSideConnection(
       () => ({
         sessionUpdate: async (notification) => listeners.get(notification.sessionId)?.update(notification.update),
@@ -57,29 +69,23 @@ export function make(input: { readonly storage: Storage; readonly directory: str
         Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>,
       ),
     )
-    void connection.closed.then(() => {
-      if (started) started = undefined
-      live.clear()
-      listeners.clear()
-    })
     await Promise.race([connection.initialize({ protocolVersion: 1, clientCapabilities: {} }), failed])
-    return { child, connection }
+    return { child, connection, live, listeners }
   }
 
-  const session = async (sessionID: string) => {
-    const known = live.get(sessionID)
+  const session = async (process: Process, sessionID: string) => {
+    const known = process.live.get(sessionID)
     if (known) return known
-    const { connection } = await start()
     const saved = await input.storage.get(key(sessionID))
     const opened = saved
-      ? await connection
+      ? await process.connection
           .resumeSession({ sessionId: saved, cwd: input.directory, mcpServers: [] })
           .then(() => saved)
           .catch(() => undefined)
       : undefined
-    const acpID = opened ?? (await connection.newSession({ cwd: input.directory, mcpServers: [] })).sessionId
+    const acpID = opened ?? (await process.connection.newSession({ cwd: input.directory, mcpServers: [] })).sessionId
     if (acpID !== saved) await input.storage.set(key(sessionID), acpID)
-    live.set(sessionID, acpID)
+    process.live.set(sessionID, acpID)
     return acpID
   }
 
@@ -91,25 +97,30 @@ export function make(input: { readonly storage: Storage; readonly directory: str
       listener: Listener,
       signal: AbortSignal,
     ): Promise<PromptResponse> => {
-      const sessionId = await session(sessionID)
-      const { connection } = await start()
-      listeners.set(sessionId, listener)
-      const cancel = () => void connection.cancel({ sessionId }).catch(() => {})
+      const process = await start()
+      const sessionId = await session(process, sessionID)
+      process.listeners.set(sessionId, listener)
+      const cancel = () => void process.connection.cancel({ sessionId }).catch(() => {})
       if (signal.aborted) cancel()
       signal.addEventListener("abort", cancel, { once: true })
-      return connection.prompt({ sessionId, prompt: [{ type: "text", text }] }).finally(() => {
+      return process.connection.prompt({ sessionId, prompt: [{ type: "text", text }] }).finally(() => {
         signal.removeEventListener("abort", cancel)
-        listeners.delete(sessionId)
+        process.listeners.delete(sessionId)
       })
     },
     /** Releases agy's in-memory session; the saved ID still lets the conversation resume later. */
     release: async (sessionID: string) => {
-      const acpID = live.get(sessionID)
-      if (!acpID) return
-      live.delete(sessionID)
-      const process = await start()
+      const process = await started?.catch(() => undefined)
+      const acpID = process?.live.get(sessionID)
+      if (!process || !acpID) return
+      process.live.delete(sessionID)
       await process.connection.closeSession({ sessionId: acpID }).catch(() => {})
-      if (live.size === 0) process.child.kill()
+      if (process.live.size > 0) return
+      if (ready !== process) return
+      // The connection only reports closing after the exit, and a prompt may arrive before that.
+      started = undefined
+      ready = undefined
+      process.child.kill()
     },
     forget: (sessionID: string) => input.storage.remove(key(sessionID)),
     dispose: () => {

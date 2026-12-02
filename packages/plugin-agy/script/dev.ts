@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Runs an isolated opencode from this worktree with the agy plugin loaded. Config, data, state, cache and the database
 // live in a temp directory, and `--standalone` keeps it off the background service, so a running opencode is untouched.
-// agy keeps using the real HOME login. Arguments pass through, for example:
+// AGY_DEV_PLUGINS adds more plugin directories, colon separated. agy keeps using the real HOME login. Arguments pass through, for example:
 //   bun run dev                                   (TUI)
 //   bun run dev run -m agy/acp "say hi"           (one prompt against agy)
 import fs from "node:fs/promises"
@@ -15,7 +15,10 @@ const persistent = process.env.AGY_DEV_ROOT
 const root = persistent ?? (await fs.mkdtemp(path.join(os.tmpdir(), "opencode-agy-")))
 const project = path.join(root, "project")
 await fs.mkdir(project, { recursive: true })
-await Bun.write(path.join(project, "opencode.json"), JSON.stringify({ plugin: [plugin] }, null, 2))
+await Bun.write(
+  path.join(project, "opencode.json"),
+  JSON.stringify({ plugin: [plugin, ...(process.env.AGY_DEV_PLUGINS?.split(":") ?? [])] }, null, 2),
+)
 
 // Bun reads bunfig.toml from the working directory, which is the project, so the CLI's preload is repeated here.
 await Bun.write(

@@ -18,3 +18,9 @@ bun run dev                                 # TUI
 bun run dev run -m agy/acp "say hi"         # one prompt against agy
 AGY_DEV_ROOT=/tmp/agy bun run dev run -c ...  # keep sessions between runs
 ```
+
+End to end, with a scripted stand-in for the main agent's LLM (needs a logged-in `agy`; the first prompt ends with the subagent's `e2e-pong`, and `followup` or `concurrent` in the prompt exercises a follow-up to the same child or two children at once):
+
+```sh
+AGY_DEV_PLUGINS=$PWD/test/e2e/fake-llm bun run dev run --auto -m fake/llm "go"
+```
