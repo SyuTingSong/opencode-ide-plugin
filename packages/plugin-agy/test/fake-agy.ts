@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Minimal ACP agent that stands in for `agy acp`: streams a thought, a tool call that needs permission, then a reply.
 import { AgentSideConnection, ndJsonStream, type Agent } from "@agentclientprotocol/sdk"
+import { readFileSync } from "node:fs"
 import { Readable, Writable } from "node:stream"
 
 const sessions = new Set<string>()
@@ -18,7 +19,14 @@ const connection: AgentSideConnection = new AgentSideConnection(
       closeSession: async () => ({}),
       cancel: async () => {},
       prompt: async (params) => {
-        const text = params.prompt.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+        const text = params.prompt
+          .map((part) => {
+            if (part.type === "text") return part.text
+            if (part.type === "image") return `[image ${part.mimeType} ${Buffer.from(part.data, "base64").length}b]`
+            if (part.type === "resource_link") return `[file ${part.name} ${readFileSync(new URL(part.uri), "utf8")}]`
+            return `[${part.type}]`
+          })
+          .join("")
         const update = (value: Parameters<typeof conn.sessionUpdate>[0]["update"]) =>
           conn.sessionUpdate({ sessionId: params.sessionId, update: value })
         await update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } })

@@ -1,5 +1,6 @@
 import {
   ClientSideConnection,
+  type ContentBlock,
   ndJsonStream,
   type PromptResponse,
   type RequestPermissionRequest,
@@ -93,7 +94,7 @@ export function make(input: { readonly storage: Storage; readonly directory: str
     /** Sends one prompt to the session's agy conversation and resolves when agy's own loop ends the turn. */
     prompt: async (
       sessionID: string,
-      text: string,
+      prompt: ContentBlock[],
       listener: Listener,
       signal: AbortSignal,
     ): Promise<PromptResponse> => {
@@ -103,7 +104,7 @@ export function make(input: { readonly storage: Storage; readonly directory: str
       const cancel = () => void process.connection.cancel({ sessionId }).catch(() => {})
       if (signal.aborted) cancel()
       signal.addEventListener("abort", cancel, { once: true })
-      return process.connection.prompt({ sessionId, prompt: [{ type: "text", text }] }).finally(() => {
+      return process.connection.prompt({ sessionId, prompt }).finally(() => {
         signal.removeEventListener("abort", cancel)
         process.listeners.delete(sessionId)
       })

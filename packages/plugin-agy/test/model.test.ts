@@ -1,4 +1,4 @@
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { afterEach, describe, expect, test } from "bun:test"
 import path from "node:path"
 import { make } from "../src/acp.js"
@@ -21,6 +21,7 @@ afterEach(() => {
 async function run(
   allowed: boolean,
   headers: Record<string, string> = { [SESSION_HEADER]: "ses_1", [KIND_HEADER]: "primary" },
+  files: Extract<LanguageModelV3Prompt[number]["content"][number], { type: "file" }>[] = [],
 ) {
   const agy = make({ storage, directory: process.cwd(), command })
   agents.push(agy)
@@ -30,7 +31,7 @@ async function run(
     prompt: [
       { role: "user", content: [{ type: "text", text: "old" }] },
       { role: "assistant", content: [{ type: "text", text: "answer" }] },
-      { role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "user", content: [{ type: "text", text: "hello" }, ...files] },
     ],
   })
   const parts: LanguageModelV3StreamPart[] = []
@@ -79,10 +80,21 @@ describe("agy model", () => {
     const agy = make({ storage, directory: process.cwd(), command })
     agents.push(agy)
     const listener = { update: () => {}, permission: async () => ({ outcome: { outcome: "cancelled" as const } }) }
-    await agy.prompt("ses_2", "one", listener, new AbortController().signal)
+    await agy.prompt("ses_2", [{ type: "text", text: "one" }], listener, new AbortController().signal)
     await agy.release("ses_2")
-    const second = await agy.prompt("ses_2", "two", listener, new AbortController().signal)
+    const second = await agy.prompt("ses_2", [{ type: "text", text: "two" }], listener, new AbortController().signal)
     expect(second.stopReason).toBe("end_turn")
     expect(saved.get("acp-session:ses_2")).toBe("fake-0")
+  })
+
+  test("passes images inline and other files by path", async () => {
+    const png = Buffer.from("not really a png")
+    const parts = await run(true, undefined, [
+      { type: "file", mediaType: "image/png", filename: "a.png", data: png.toString("base64") },
+      { type: "file", mediaType: "text/plain", filename: "note.txt", data: new TextEncoder().encode("kumquat") },
+    ])
+    expect(parts.find((part) => part.type === "text-delta")).toMatchObject({
+      delta: `echo:hello[image image/png ${png.length}b][file note.txt kumquat]`,
+    })
   })
 })

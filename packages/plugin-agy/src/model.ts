@@ -1,13 +1,13 @@
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
-  LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { PromptResponse, RequestPermissionRequest, SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk"
 import type { Agy } from "./acp.js"
+import { latestPrompt } from "./prompt.js"
 
 export const PROVIDER = "agy"
 export const KIND_HEADER = "x-opencode-agy-kind"
@@ -39,7 +39,7 @@ export class Model implements LanguageModelV3 {
     if (!sessionID) throw new Error("agy needs an OpenCode session")
     // Titles, compaction and stateless generation would otherwise start an agy turn with a prompt that is not the user's.
     if (headers[KIND_HEADER] !== "primary") throw new Error("agy only runs primary session requests")
-    const text = latestUserText(options.prompt)
+    const prompt = await latestPrompt(options.prompt, sessionID)
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const convert = translator()
@@ -50,7 +50,7 @@ export class Model implements LanguageModelV3 {
         void this.agy
           .prompt(
             sessionID,
-            text,
+            prompt,
             {
               update: (update) => {
                 if (!cancelled) for (const part of convert.update(update)) controller.enqueue(part)
@@ -83,19 +83,6 @@ export class Model implements LanguageModelV3 {
     })
     return { stream }
   }
-}
-
-// The agy session keeps its own history, so only what the user added since agy last answered is sent.
-function latestUserText(prompt: LanguageModelV3Prompt) {
-  const last = prompt.findLastIndex((message) => message.role === "assistant")
-  return prompt
-    .slice(last + 1)
-    .flatMap((message) =>
-      message.role === "user"
-        ? [message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")]
-        : [],
-    )
-    .join("\n\n")
 }
 
 function translator() {

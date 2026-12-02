@@ -39,7 +39,7 @@ export default Plugin.define({
               ...Model.Info.default(Provider.ID.make(PROVIDER), Model.ID.make(MODEL)),
               name: "Antigravity CLI",
               // agy runs its own tools; OpenCode offers it none.
-              capabilities: { tools: false, input: ["text"], output: ["text"] },
+              capabilities: { tools: false, input: ["text", "image", "pdf"], output: ["text"] },
             },
           ],
         })
