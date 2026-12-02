@@ -40,6 +40,9 @@ export default Plugin.define({
               name: "Antigravity CLI",
               // agy runs its own tools; OpenCode offers it none.
               capabilities: { tools: false, input: ["text", "image", "pdf"], output: ["text"] },
+              // agy reports usage summed over its internal steps, which OpenCode would read as a huge context and
+              // auto-compact with another model. An unknown window disables auto compaction; agy compacts itself.
+              limit: { context: 0, output: 0 },
             },
           ],
         })
