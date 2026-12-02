@@ -1,7 +1,9 @@
 import { Agent, Model, Plugin, Provider } from "@opencode/plugin/effect"
+import type { RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import type { Session } from "@opencode/schema/session"
 import { Effect, Option } from "effect"
 import { make as makeAgy } from "./acp.js"
+import { readOnly } from "./read-only.js"
 import { KIND_HEADER, Model as AgyModel, PROVIDER } from "./model.js"
 
 const PACKAGE = "@opencode/plugin-agy"
@@ -60,14 +62,16 @@ export default Plugin.define({
           Effect.sync(() => {
             if (evt.package !== PACKAGE) return
             const permissions = {
-              ask: (sessionID: string, request: Parameters<typeof AgyModel.prototype.permissions.ask>[1]) =>
+              ask: (sessionID: string, request: RequestPermissionRequest) =>
                 run(
                   ctx.permission
                     .assert({
                       sessionID: sessionID as Session.ID,
                       agent: Agent.ID.make(AGENT),
                       action: "agy",
-                      resources: [request.toolCall.title ?? request.toolCall.kind ?? "tool"],
+                      resources: [resource(request)],
+                      // "Allow always" remembers this exact command; a wildcard would also cover chained commands.
+                      save: [resource(request)],
                       metadata: { kind: request.toolCall.kind, input: request.toolCall.rawInput },
                     })
                     .pipe(
@@ -79,6 +83,14 @@ export default Plugin.define({
             evt.sdk = { languageModel: (modelID: string) => new AgyModel(modelID, agy, permissions) }
           }),
         { providerID: Provider.ID.make(PROVIDER) },
+      )
+
+      // Read-only shell commands skip the prompt. Deny rules are checked before this hook, so they still apply.
+      yield* ctx.permission.hook("evaluate", (event) =>
+        Effect.sync(() => {
+          if (event.action !== "agy" || event.effect !== "ask") return
+          if (event.metadata?.kind === "execute" && event.resources.every(readOnly)) event.effect = "allow"
+        }),
       )
 
       yield* ctx.session.hook(
@@ -126,3 +138,5 @@ export default Plugin.define({
       )
     }),
 })
+
+const resource = (request: RequestPermissionRequest) => request.toolCall.title ?? request.toolCall.kind ?? "tool"
