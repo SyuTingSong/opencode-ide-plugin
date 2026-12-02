@@ -50,7 +50,7 @@ export default Plugin.define({
           item.name = Agent.Name.make("Antigravity")
           item.description =
             "Antigravity CLI (agy) with its own agent loop, tools and Google login. Give it a self-contained task; it works in the project directory and replies with its result."
-          item.mode = "subagent"
+          item.mode = "all"
           item.model = { providerID: Provider.ID.make(PROVIDER), id: Model.ID.make(MODEL) }
           item.permissions.push({ action: "agy", resource: "*", effect: "ask" })
         })
