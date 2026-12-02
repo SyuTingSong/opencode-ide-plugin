@@ -48,14 +48,23 @@ class Fake implements LanguageModelV3 {
           )
         : last?.role === "tool"
           ? say("launched")
-          : first.includes("followup") && sessionID && !all.includes('"sessionID":"ses_')
+          : first.includes("linger") && !all.includes('"toolName":"shell"')
             ? launch([
-                call("call_f", {
-                  sessionID,
-                  prompt: "Which exact string did I ask you to reply with earlier? Answer with that string only.",
-                }),
+                {
+                  type: "tool-call",
+                  toolCallId: "call_s",
+                  toolName: "shell",
+                  input: JSON.stringify({ command: "sleep 12" }),
+                },
               ])
-            : say(`RESULT ${text(last)}`)
+            : first.includes("followup") && sessionID && !all.includes('"sessionID":"ses_')
+              ? launch([
+                  call("call_f", {
+                    sessionID,
+                    prompt: "Which exact string did I ask you to reply with earlier? Answer with that string only.",
+                  }),
+                ])
+              : say(`RESULT ${text(last)}`)
     return { stream: new ReadableStream({ start: (c) => (parts.forEach((p) => c.enqueue(p)), c.close()) }) }
   }
 }
