@@ -624,6 +624,23 @@
         "vite-plugin-solid",
       ],
     },
+    "packages/plugin-agy": {
+      "name": "@opencode/plugin-agy",
+      "version": "2.4.3",
+      "dependencies": {
+        "@agentclientprotocol/sdk": "1.6.0",
+        "@ai-sdk/provider": "3.0.19",
+        "@opencode/plugin": "workspace:*",
+        "@opencode/schema": "workspace:*",
+        "effect": "catalog:",
+      },
+      "devDependencies": {
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
     "packages/plugin-browser": {
       "name": "@opencode/plugin-browser",
       "version": "2.4.4",
@@ -1908,6 +1925,8 @@
     "@opencode/patchmark": ["@opencode/patchmark@workspace:packages/patchmark"],
 
     "@opencode/plugin": ["@opencode/plugin@workspace:packages/plugin"],
+
+    "@opencode/plugin-agy": ["@opencode/plugin-agy@workspace:packages/plugin-agy"],
 
     "@opencode/plugin-browser": ["@opencode/plugin-browser@workspace:packages/plugin-browser"],
 
