@@ -5,10 +5,17 @@ import {
   type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
+  type SessionConfigOption,
+  type SessionConfigSelectOptions,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk"
 import { spawn, type ChildProcess } from "node:child_process"
 import { Readable, Writable } from "node:stream"
+
+export interface SessionConfig {
+  readonly model: string
+  readonly effort: string
+}
 
 export interface Listener {
   readonly update: (update: SessionUpdate) => void
@@ -21,11 +28,16 @@ export interface Storage {
   readonly remove: (key: string) => Promise<void>
 }
 
+interface LiveSession {
+  readonly id: string
+  configOptions: SessionConfigOption[]
+}
+
 interface Process {
   readonly child: ChildProcess
   readonly connection: ClientSideConnection
-  /** OpenCode session ID to ACP session ID, for the sessions this process has open. */
-  readonly live: Map<string, string>
+  /** OpenCode session ID to live ACP session, for the sessions this process has open. */
+  readonly live: Map<string, LiveSession>
   readonly listeners: Map<string, Listener>
 }
 
@@ -55,11 +67,18 @@ export function make(input: { readonly storage: Storage; readonly directory: str
   const connect = async () => {
     const child = spawn(input.command ?? "agy", ["acp", "--disable-telemetry"], { stdio: ["pipe", "pipe", "ignore"] })
     const failed = new Promise<never>((_, reject) => child.once("error", reject))
-    const live = new Map<string, string>()
+    const live = new Map<string, LiveSession>()
     const listeners = new Map<string, Listener>()
     const connection = new ClientSideConnection(
       () => ({
-        sessionUpdate: async (notification) => listeners.get(notification.sessionId)?.update(notification.update),
+        sessionUpdate: async (notification) => {
+          if (notification.update.sessionUpdate === "config_option_update") {
+            for (const entry of live.values()) {
+              if (entry.id === notification.sessionId) entry.configOptions = notification.update.configOptions
+            }
+          }
+          listeners.get(notification.sessionId)?.update(notification.update)
+        },
         requestPermission: async (request) => {
           const listener = listeners.get(request.sessionId)
           return listener ? listener.permission(request) : { outcome: { outcome: "cancelled" } }
@@ -74,20 +93,24 @@ export function make(input: { readonly storage: Storage; readonly directory: str
     return { child, connection, live, listeners }
   }
 
-  const session = async (process: Process, sessionID: string) => {
+  const session = async (process: Process, sessionID: string): Promise<LiveSession> => {
     const known = process.live.get(sessionID)
     if (known) return known
     const saved = await input.storage.get(key(sessionID))
-    const opened = saved
+    const resumed = saved
       ? await process.connection
           .resumeSession({ sessionId: saved, cwd: input.directory, mcpServers: [] })
-          .then(() => saved)
+          .then((response) => ({ id: saved, configOptions: response.configOptions ?? [] }))
           .catch(() => undefined)
       : undefined
-    const acpID = opened ?? (await process.connection.newSession({ cwd: input.directory, mcpServers: [] })).sessionId
-    if (acpID !== saved) await input.storage.set(key(sessionID), acpID)
-    process.live.set(sessionID, acpID)
-    return acpID
+    const live: LiveSession =
+      resumed ??
+      (await process.connection
+        .newSession({ cwd: input.directory, mcpServers: [] })
+        .then((response): LiveSession => ({ id: response.sessionId, configOptions: response.configOptions ?? [] })))
+    if (live.id !== saved) await input.storage.set(key(sessionID), live.id)
+    process.live.set(sessionID, live)
+    return live
   }
 
   return {
@@ -95,27 +118,29 @@ export function make(input: { readonly storage: Storage; readonly directory: str
     prompt: async (
       sessionID: string,
       prompt: ContentBlock[],
+      config: SessionConfig,
       listener: Listener,
       signal: AbortSignal,
     ): Promise<PromptResponse> => {
       const process = await start()
-      const sessionId = await session(process, sessionID)
-      process.listeners.set(sessionId, listener)
-      const cancel = () => void process.connection.cancel({ sessionId }).catch(() => {})
+      const live = await session(process, sessionID)
+      await configure(process, live, config)
+      process.listeners.set(live.id, listener)
+      const cancel = () => void process.connection.cancel({ sessionId: live.id }).catch(() => {})
       if (signal.aborted) cancel()
       signal.addEventListener("abort", cancel, { once: true })
-      return process.connection.prompt({ sessionId, prompt }).finally(() => {
+      return process.connection.prompt({ sessionId: live.id, prompt }).finally(() => {
         signal.removeEventListener("abort", cancel)
-        process.listeners.delete(sessionId)
+        process.listeners.delete(live.id)
       })
     },
     /** Releases agy's in-memory session; the saved ID still lets the conversation resume later. */
     release: async (sessionID: string) => {
       const process = await started?.catch(() => undefined)
-      const acpID = process?.live.get(sessionID)
-      if (!process || !acpID) return
+      const live = process?.live.get(sessionID)
+      if (!process || !live) return
       process.live.delete(sessionID)
-      await process.connection.closeSession({ sessionId: acpID }).catch(() => {})
+      await process.connection.closeSession({ sessionId: live.id }).catch(() => {})
       if (process.live.size > 0) return
       if (ready !== process) return
       // The connection only reports closing after the exit, and a prompt may arrive before that.
@@ -128,6 +153,41 @@ export function make(input: { readonly storage: Storage; readonly directory: str
       void started?.then((process) => process.child.kill()).catch(() => {})
     },
   }
+}
+
+async function configure(process: Process, live: LiveSession, config: SessionConfig) {
+  await applySelectOption(process, live, "model", config.model)
+  await applySelectOption(process, live, "thought_level", config.effort)
+}
+
+async function applySelectOption(process: Process, live: LiveSession, configId: string, value: string) {
+  const current = selectOption(live.configOptions, configId)
+  if (!selectValues(current.options).includes(value)) {
+    throw new Error(`agy does not support ${configId} "${value}"`)
+  }
+  if (current.currentValue === value) return
+  const response = await process.connection.setSessionConfigOption({
+    sessionId: live.id,
+    configId,
+    value,
+  })
+  live.configOptions = response.configOptions
+  const updated = selectOption(live.configOptions, configId)
+  if (updated.currentValue !== value) {
+    throw new Error(`agy failed to set ${configId} to "${value}" (got "${updated.currentValue}")`)
+  }
+}
+
+function selectOption(options: SessionConfigOption[], configId: string) {
+  const option = options.find((item) => item.id === configId)
+  if (!option || option.type !== "select") {
+    throw new Error(`agy session is missing select config option "${configId}"`)
+  }
+  return option
+}
+
+function selectValues(options: SessionConfigSelectOptions): string[] {
+  return options.flatMap((entry) => ("options" in entry ? entry.options.map((item) => item.value) : [entry.value]))
 }
 
 export type Agy = ReturnType<typeof make>

@@ -6,12 +6,21 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { PromptResponse, RequestPermissionRequest, SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk"
-import type { Agy } from "./acp.js"
+import type { Agy, SessionConfig } from "./acp.js"
 import { latestPrompt } from "./prompt.js"
 
 export const PROVIDER = "agy"
 export const KIND_HEADER = "x-opencode-agy-kind"
 export const SESSION_HEADER = "x-opencode-session-id"
+export const PARENT_SESSION_HEADER = "x-opencode-parent-session-id"
+export const DEFAULT_MODEL = "gemini-4-neon"
+export const DEFAULT_EFFORT = "high"
+
+export const MODELS = [
+  { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"] },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon", efforts: ["low", "medium", "high"] },
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+] as const
 
 export interface Permissions {
   /** Resolves true when the user allows the request. */
@@ -39,6 +48,8 @@ export class Model implements LanguageModelV3 {
     if (!sessionID) throw new Error("agy needs an OpenCode session")
     // Titles, compaction and stateless generation would otherwise start an agy turn with a prompt that is not the user's.
     if (headers[KIND_HEADER] !== "primary") throw new Error("agy only runs primary session requests")
+    if (!headers[PARENT_SESSION_HEADER]) throw new Error("agy only runs subagent sessions")
+    const config = resolveConfig(this.modelId, options.providerOptions?.[PROVIDER]?.effort)
     const prompt = await latestPrompt(options.prompt, sessionID)
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
@@ -51,6 +62,7 @@ export class Model implements LanguageModelV3 {
           .prompt(
             sessionID,
             prompt,
+            config,
             {
               update: (update) => {
                 if (!cancelled) for (const part of convert.update(update)) controller.enqueue(part)
@@ -189,4 +201,17 @@ function usage(response: PromptResponse): LanguageModelV3Usage {
       text: output === undefined ? undefined : output - (reasoning ?? 0),
     },
   }
+}
+
+function resolveConfig(modelId: string, rawEffort: unknown): SessionConfig {
+  const model = MODELS.find((item) => item.id === modelId)
+  if (!model) throw new Error(`Unsupported agy model: ${modelId}`)
+  if (rawEffort !== undefined && typeof rawEffort !== "string") {
+    throw new Error(`Unsupported effort for ${model.id}: ${String(rawEffort)}`)
+  }
+  const effort = rawEffort ?? DEFAULT_EFFORT
+  if (!model.efforts.some((item) => item === effort)) {
+    throw new Error(`Unsupported effort "${effort}" for ${model.id}. Allowed: ${model.efforts.join(", ")}`)
+  }
+  return { model: model.id, effort }
 }

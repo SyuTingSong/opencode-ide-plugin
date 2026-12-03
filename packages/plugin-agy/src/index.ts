@@ -4,10 +4,9 @@ import type { Session } from "@opencode/schema/session"
 import { Effect, Option } from "effect"
 import { make as makeAgy } from "./acp.js"
 import { readOnly } from "./read-only.js"
-import { KIND_HEADER, Model as AgyModel, PROVIDER } from "./model.js"
+import { DEFAULT_EFFORT, DEFAULT_MODEL, KIND_HEADER, Model as AgyModel, MODELS, PROVIDER } from "./model.js"
 
 const PACKAGE = "@opencode/plugin-agy"
-const MODEL = "acp"
 const AGENT = "agy"
 
 export default Plugin.define({
@@ -34,17 +33,19 @@ export default Plugin.define({
             activation: "enabled",
             package: `aisdk:${PACKAGE}`,
           },
-          models: [
-            {
-              ...Model.Info.default(Provider.ID.make(PROVIDER), Model.ID.make(MODEL)),
-              name: "Antigravity CLI",
-              // agy runs its own tools; OpenCode offers it none.
-              capabilities: { tools: false, input: ["text", "image", "pdf"], output: ["text"] },
-              // agy reports usage summed over its internal steps, which OpenCode would read as a huge context and
-              // auto-compact with another model. An unknown window disables auto compaction; agy compacts itself.
-              limit: { context: 0, output: 0 },
-            },
-          ],
+          models: MODELS.map((item) => ({
+            ...Model.Info.default(Provider.ID.make(PROVIDER), Model.ID.make(item.id)),
+            name: item.name,
+            // agy runs its own tools; OpenCode offers it none.
+            capabilities: { tools: false, input: ["text", "image", "pdf"], output: ["text"] },
+            variants: item.efforts.map((effort) => ({
+              id: Model.VariantID.make(effort),
+              settings: { effort },
+            })),
+            // agy reports usage summed over its internal steps, which OpenCode would read as a huge context and
+            // auto-compact with another model. An unknown window disables auto compaction; agy compacts itself.
+            limit: { context: 0, output: 0 },
+          })),
         })
       })
 
@@ -54,7 +55,11 @@ export default Plugin.define({
           item.description =
             "Antigravity CLI (agy) with its own agent loop, tools and Google login. Give it a self-contained task; it works in the project directory and replies with its result."
           item.mode = "subagent"
-          item.model = { providerID: Provider.ID.make(PROVIDER), id: Model.ID.make(MODEL) }
+          item.model = {
+            providerID: Provider.ID.make(PROVIDER),
+            id: Model.ID.make(DEFAULT_MODEL),
+            variant: Model.VariantID.make(DEFAULT_EFFORT),
+          }
           item.permissions.push({ action: "agy", resource: "*", effect: "ask" })
         })
       })

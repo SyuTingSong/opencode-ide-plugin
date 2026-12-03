@@ -19,6 +19,8 @@ class Fake implements LanguageModelV3 {
     const all = JSON.stringify(options.prompt)
     const first = text(options.prompt.find((message) => message.role === "user"))
     const result = last?.role === "user" && text(last).includes("background-result")
+    const initialModel = first.match(/\bmodel:([^\s"\\]+)/)?.[1]
+    const followupModel = first.match(/\bfollowup:([^\s"\\]+)/)?.[1] ?? "agy/gemini-4-hydrogen#medium"
     const call = (id: string, input: object): LanguageModelV3StreamPart => ({
       type: "tool-call",
       toolCallId: id,
@@ -41,10 +43,15 @@ class Fake implements LanguageModelV3 {
         ? launch(
             first.includes("concurrent")
               ? [
-                  call("call_1", { prompt: "Reply with exactly: A-one" }),
-                  call("call_2", { prompt: "Reply with exactly: B-two" }),
+                  call("call_1", { model: "agy/gemini-4-neon#xhigh", prompt: "Reply with exactly: A-one" }),
+                  call("call_2", { model: "agy/gemini-4-carbon#high", prompt: "Reply with exactly: B-two" }),
                 ]
-              : [call("call_1", { prompt: "Reply with exactly: e2e-pong" })],
+              : [
+                  call("call_1", {
+                    ...(initialModel ? { model: initialModel } : {}),
+                    prompt: "Reply with exactly: e2e-pong",
+                  }),
+                ],
           )
         : last?.role === "tool"
           ? say("launched")
@@ -61,6 +68,7 @@ class Fake implements LanguageModelV3 {
               ? launch([
                   call("call_f", {
                     sessionID,
+                    model: followupModel,
                     prompt: "Which exact string did I ask you to reply with earlier? Answer with that string only.",
                   }),
                 ])

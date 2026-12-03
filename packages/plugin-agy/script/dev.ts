@@ -2,8 +2,8 @@
 // Runs an isolated opencode from this worktree with the agy plugin loaded. Config, data, state, cache and the database
 // live in a temp directory, and `--standalone` keeps it off the background service, so a running opencode is untouched.
 // AGY_DEV_PLUGINS adds more plugin directories, colon separated. agy keeps using the real HOME login. Arguments pass through, for example:
-//   bun run dev                                   (TUI)
-//   bun run dev run -m agy/acp "say hi"           (one prompt against agy)
+//   bun run dev                                                                          (TUI)
+//   AGY_DEV_PLUGINS=$PWD/test/e2e/fake-llm bun run dev run --auto -m fake/llm "go"       (isolated subagent e2e)
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
