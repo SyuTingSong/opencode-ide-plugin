@@ -5,10 +5,29 @@ import {
   AgentSideConnection,
   ndJsonStream,
   type Agent,
+  type PermissionOption,
+  type RequestPermissionResponse,
   type SessionConfigOption,
+  type ToolCallContent,
+  type ToolCallLocation,
+  type ToolCallUpdate,
+  type ToolKind,
 } from "@agentclientprotocol/sdk"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Readable, Writable } from "node:stream"
+
+export interface FakeToolCall {
+  toolCallId?: string
+  kind?: ToolKind
+  name?: string
+  title?: string
+  rawInput?: unknown
+  locations?: ToolCallLocation[]
+  content?: ToolCallContent[]
+  requestToolCall?: Partial<ToolCallUpdate>
+  options?: PermissionOption[]
+  failedText?: string
+}
 
 export interface FakeAgyState {
   nextId?: number
@@ -18,6 +37,8 @@ export interface FakeAgyState {
   grouped?: boolean
   omitConfigOptions?: boolean
   ignoreValueChange?: boolean
+  toolCall?: FakeToolCall
+  permissionReplies?: Array<{ toolCallId: string; outcome: RequestPermissionResponse["outcome"] }>
   events: Array<
     | { sessionId: string; type: "new" | "resume" | "prompt"; text?: string }
     | { sessionId: string; type: "set_config"; configId: string; value: string }
@@ -135,29 +156,44 @@ const connection: AgentSideConnection = new AgentSideConnection(
         })
         const update = (value: Parameters<typeof conn.sessionUpdate>[0]["update"]) =>
           conn.sessionUpdate({ sessionId: params.sessionId, update: value })
+        const script = readState().toolCall
+        const toolCallId = script?.toolCallId ?? "t1"
+        const options: PermissionOption[] = script?.options ?? [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ]
         await update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } })
         await update({
           sessionUpdate: "tool_call",
-          toolCallId: "t1",
-          title: "echo hi",
-          kind: "execute",
+          toolCallId,
+          title: script?.title ?? "echo hi",
+          kind: script?.kind ?? "execute",
+          ...(script?.name !== undefined ? { name: script.name } : {}),
           status: "pending",
-          rawInput: { cmd: "echo hi" },
+          rawInput: script && "rawInput" in script ? script.rawInput : { cmd: "echo hi" },
+          ...(script?.locations !== undefined ? { locations: script.locations } : {}),
+          ...(script?.content !== undefined ? { content: script.content } : {}),
         })
         const reply = await conn.requestPermission({
           sessionId: params.sessionId,
-          toolCall: { toolCallId: "t1", title: "echo hi", kind: "execute" },
-          options: [
-            { optionId: "allow", name: "Allow", kind: "allow_once" },
-            { optionId: "deny", name: "Deny", kind: "reject_once" },
-          ],
+          toolCall: script?.requestToolCall
+            ? { toolCallId, ...script.requestToolCall }
+            : { toolCallId, title: script?.title ?? "echo hi", kind: script?.kind ?? "execute" },
+          options,
         })
-        const allowed = reply.outcome.outcome === "selected" && reply.outcome.optionId === "allow"
+        updateState((state) => {
+          state.permissionReplies ??= []
+          state.permissionReplies.push({ toolCallId, outcome: reply.outcome })
+        })
+        const selectedId = reply.outcome.outcome === "selected" ? reply.outcome.optionId : undefined
+        const selected = selectedId ? options.find((item) => item.optionId === selectedId) : undefined
+        const allowed = selected?.kind === "allow_once" || selected?.kind === "allow_always"
+        const deniedText = script?.failedText ?? "denied"
         await update({
           sessionUpdate: "tool_call_update",
-          toolCallId: "t1",
+          toolCallId,
           status: allowed ? "completed" : "failed",
-          content: [{ type: "content", content: { type: "text", text: allowed ? "hi" : "denied" } }],
+          content: [{ type: "content", content: { type: "text", text: allowed ? "hi" : deniedText } }],
         })
         await update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `echo:${text}` } })
         return {

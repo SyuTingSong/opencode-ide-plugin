@@ -7,6 +7,7 @@ import type {
 } from "@ai-sdk/provider"
 import type { PromptResponse, RequestPermissionRequest, SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk"
 import type { Agy, SessionConfig } from "./acp.js"
+import { mergeToolCall, type PermissionDecision, type ToolCallContext } from "./permission.js"
 import { latestPrompt } from "./prompt.js"
 
 export const PROVIDER = "agy"
@@ -22,9 +23,15 @@ export const MODELS = [
   { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
 ] as const
 
+export type { PermissionDecision }
+
 export interface Permissions {
-  /** Resolves true when the user allows the request. */
-  readonly ask: (sessionID: string, request: RequestPermissionRequest) => Promise<boolean>
+  /** Evaluates a merged ACP tool call permission request and returns a structured decision. */
+  readonly ask: (
+    sessionID: string,
+    request: RequestPermissionRequest,
+    toolCall: ToolCallContext,
+  ) => Promise<PermissionDecision>
 }
 
 export class Model implements LanguageModelV3 {
@@ -53,7 +60,9 @@ export class Model implements LanguageModelV3 {
     const prompt = await latestPrompt(options.prompt, sessionID)
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
-    const convert = translator()
+    const toolCalls = new Map<string, ToolCallContext>()
+    const deniedReasons = new Map<string, string>()
+    const convert = translator(deniedReasons)
     let cancelled = false
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
@@ -65,11 +74,23 @@ export class Model implements LanguageModelV3 {
             config,
             {
               update: (update) => {
+                if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+                  toolCalls.set(update.toolCallId, mergeToolCall(toolCalls.get(update.toolCallId), update))
+                }
                 if (!cancelled) for (const part of convert.update(update)) controller.enqueue(part)
               },
               permission: async (request) => {
-                const allowed = await this.permissions.ask(sessionID, request).catch(() => false)
-                const option = request.options.find((item) => item.kind === (allowed ? "allow_once" : "reject_once"))
+                const merged = mergeToolCall(toolCalls.get(request.toolCall.toolCallId), request.toolCall)
+                toolCalls.set(merged.toolCallId, merged)
+                const decision = await this.permissions
+                  .ask(sessionID, request, merged)
+                  .catch((): PermissionDecision => ({ outcome: "declined" }))
+                if (decision.outcome !== "allow" && "reason" in decision && decision.reason) {
+                  deniedReasons.set(merged.toolCallId, decision.reason)
+                }
+                // Never reply with allow_always/reject_always so OpenCode stays the single policy authority.
+                const wanted = decision.outcome === "allow" ? "allow_once" : "reject_once"
+                const option = request.options.find((item) => item.kind === wanted)
                 return option
                   ? { outcome: { outcome: "selected", optionId: option.optionId } }
                   : { outcome: { outcome: "cancelled" } }
@@ -97,7 +118,7 @@ export class Model implements LanguageModelV3 {
   }
 }
 
-function translator() {
+function translator(deniedReasons: ReadonlyMap<string, string>) {
   let counter = 0
   let open: { readonly type: "text" | "reasoning"; readonly id: string } | undefined
   const calls = new Map<string, string>()
@@ -140,11 +161,13 @@ function translator() {
             })
           }
           if (update.status === "completed" || update.status === "failed") {
+            const rawResult = output(update.content ?? undefined, update.rawOutput)
+            const reason = update.status === "failed" ? deniedReasons.get(update.toolCallId) : undefined
             parts.push({
               type: "tool-result",
               toolCallId: update.toolCallId,
               toolName: calls.get(update.toolCallId) ?? name,
-              result: output(update.content ?? undefined, update.rawOutput),
+              result: formatToolResult(rawResult, reason),
               isError: update.status === "failed",
             })
           }
@@ -169,6 +192,13 @@ function translator() {
       ]
     },
   }
+}
+
+function formatToolResult(raw: string, deniedReason: string | undefined) {
+  if (!deniedReason) return raw
+  if (!raw || raw.trim().toLowerCase() === "denied") return deniedReason
+  if (raw.includes(deniedReason)) return raw
+  return `${raw}\n${deniedReason}`
 }
 
 function output(content: readonly ToolCallContent[] | undefined, raw: unknown) {

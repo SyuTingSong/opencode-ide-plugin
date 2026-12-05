@@ -4,7 +4,18 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { make } from "../src/acp.js"
-import { DEFAULT_MODEL, KIND_HEADER, Model, MODELS, PARENT_SESSION_HEADER, PROVIDER, SESSION_HEADER } from "../src/model.js"
+import {
+  DEFAULT_MODEL,
+  KIND_HEADER,
+  Model,
+  MODELS,
+  PARENT_SESSION_HEADER,
+  type PermissionDecision,
+  type Permissions,
+  PROVIDER,
+  SESSION_HEADER,
+} from "../src/model.js"
+import type { ToolCallContext } from "../src/permission.js"
 import type { FakeAgyState } from "./fake-agy.js"
 
 const command = path.join(import.meta.dir, "fake-agy.ts")
@@ -60,12 +71,18 @@ async function runWith(
     readonly modelId?: string
     readonly effort?: string
     readonly allowed?: boolean
+    readonly decision?: PermissionDecision
+    readonly ask?: Permissions["ask"]
     readonly headers?: Record<string, string>
     readonly files?: Extract<LanguageModelV3Prompt[number]["content"][number], { type: "file" }>[]
     readonly text?: string
   } = {},
 ) {
-  const model = new Model(options.modelId ?? DEFAULT_MODEL, agy, { ask: async () => options.allowed ?? true })
+  const decision: PermissionDecision =
+    options.decision ?? (options.allowed === false ? { outcome: "declined" } : { outcome: "allow" })
+  const model = new Model(options.modelId ?? DEFAULT_MODEL, agy, {
+    ask: options.ask ?? (async () => decision),
+  })
   const { stream } = await model.doStream({
     headers: options.headers ?? subagentHeaders(),
     providerOptions: options.effort === undefined ? undefined : { [PROVIDER]: { effort: options.effort } },
@@ -119,6 +136,95 @@ describe("agy model", () => {
   test("a refused permission reaches agy as a rejection", async () => {
     const parts = await run(false)
     expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ result: "denied", isError: true })
+  })
+
+  test("merges prior tool_call fields into requestPermission before asking", async () => {
+    await writeState({
+      sessions: {},
+      events: [],
+      toolCall: {
+        toolCallId: "t_merge",
+        kind: "read",
+        name: "read_file",
+        title: "Read package.json",
+        rawInput: { path: "package.json" },
+        locations: [{ path: "/repo/package.json" }],
+        requestToolCall: { title: "Read package.json" },
+      },
+    })
+    let seen: ToolCallContext | undefined
+    await runWith(makeAgy(), {
+      ask: async (_sessionID, _request, toolCall) => {
+        seen = toolCall
+        return { outcome: "allow" }
+      },
+    })
+    expect(seen).toEqual({
+      toolCallId: "t_merge",
+      kind: "read",
+      name: "read_file",
+      title: "Read package.json",
+      rawInput: { path: "package.json" },
+      locations: [{ path: "/repo/package.json" }],
+      content: undefined,
+    })
+  })
+
+  test("only replies with allow_once or reject_once, never allow_always or reject_always", async () => {
+    const options = [
+      { optionId: "always", name: "Allow always", kind: "allow_always" as const },
+      { optionId: "once", name: "Allow once", kind: "allow_once" as const },
+      { optionId: "reject_all", name: "Reject always", kind: "reject_always" as const },
+      { optionId: "reject_one", name: "Reject once", kind: "reject_once" as const },
+    ]
+    await writeState({ sessions: {}, events: [], toolCall: { options } })
+    await runWith(makeAgy(), { decision: { outcome: "allow" } })
+    expect((await readState()).permissionReplies).toEqual([
+      { toolCallId: "t1", outcome: { outcome: "selected", optionId: "once" } },
+    ])
+
+    await writeState({ sessions: {}, events: [], toolCall: { options } })
+    await runWith(makeAgy(), { decision: { outcome: "blocked", reason: "Blocked by policy" } })
+    expect((await readState()).permissionReplies).toEqual([
+      { toolCallId: "t1", outcome: { outcome: "selected", optionId: "reject_one" } },
+    ])
+  })
+
+  test("returns cancelled instead of falling back to allow_always or reject_always", async () => {
+    const onlyAlways = [
+      { optionId: "always", name: "Allow always", kind: "allow_always" as const },
+      { optionId: "reject_all", name: "Reject always", kind: "reject_always" as const },
+    ]
+    await writeState({ sessions: {}, events: [], toolCall: { options: onlyAlways } })
+    await runWith(makeAgy(), { decision: { outcome: "allow" } })
+    expect((await readState()).permissionReplies).toEqual([{ toolCallId: "t1", outcome: { outcome: "cancelled" } }])
+
+    await writeState({ sessions: {}, events: [], toolCall: { options: onlyAlways } })
+    await runWith(makeAgy(), { decision: { outcome: "declined" } })
+    expect((await readState()).permissionReplies).toEqual([{ toolCallId: "t1", outcome: { outcome: "cancelled" } }])
+  })
+
+  test("surfaces blocked or corrected rejection reasons in tool-result", async () => {
+    const parts = await runWith(makeAgy(), {
+      decision: { outcome: "blocked", reason: "Blocked by organization policy" },
+    })
+    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({
+      result: "Blocked by organization policy",
+      isError: true,
+    })
+
+    await writeState({
+      sessions: {},
+      events: [],
+      toolCall: { failedText: "Tool call rejected" },
+    })
+    const corrected = await runWith(makeAgy(), {
+      decision: { outcome: "corrected", reason: "Use bun test instead" },
+    })
+    expect(corrected.find((part) => part.type === "tool-result")).toMatchObject({
+      result: "Tool call rejected\nUse bun test instead",
+      isError: true,
+    })
   })
 
   test("configures model before thought_level and both before prompt", async () => {

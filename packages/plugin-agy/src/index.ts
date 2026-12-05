@@ -1,10 +1,18 @@
 import { Agent, Model, Plugin, Provider } from "@opencode/plugin/effect"
-import type { RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import type { Session } from "@opencode/schema/session"
-import { Effect, Option } from "effect"
+import { Effect, Exit, Option } from "effect"
 import { make as makeAgy } from "./acp.js"
-import { readOnly } from "./read-only.js"
-import { DEFAULT_EFFORT, DEFAULT_MODEL, KIND_HEADER, Model as AgyModel, MODELS, PROVIDER } from "./model.js"
+import {
+  DEFAULT_EFFORT,
+  DEFAULT_MODEL,
+  KIND_HEADER,
+  Model as AgyModel,
+  MODELS,
+  type PermissionDecision,
+  PROVIDER,
+} from "./model.js"
+import { classifyPermissionCause, planPermission, type ToolCallContext } from "./permission.js"
+import { hasShellDeny } from "./shell.js"
 
 const PACKAGE = "@opencode/plugin-agy"
 const AGENT = "agy"
@@ -15,6 +23,11 @@ export default Plugin.define({
     Effect.gen(function* () {
       const context = yield* Effect.context<never>()
       const run = Effect.runPromiseWith(context)
+      const runExit = Effect.runPromiseExitWith(context)
+      const location = {
+        directory: ctx.location.directory,
+        projectDirectory: ctx.location.project.directory,
+      }
       const agy = makeAgy({
         directory: ctx.location.directory,
         storage: {
@@ -60,45 +73,65 @@ export default Plugin.define({
             id: Model.ID.make(DEFAULT_MODEL),
             variant: Model.VariantID.make(DEFAULT_EFFORT),
           }
-          item.permissions.push({ action: "agy", resource: "*", effect: "ask" })
+          // Match the built-in general subagent baseline while keeping `agy` fallback behind `ask`.
+          item.permissions.push(
+            { action: "question", resource: "*", effect: "deny" },
+            { action: "subagent", resource: "*", effect: "deny" },
+            { action: "agy", resource: "*", effect: "ask" },
+          )
         })
       })
+
+      const checkOpaqueShellDeny = (sessionID: Session.ID) =>
+        Effect.gen(function* () {
+          const agent = yield* ctx.agent.get({ agentID: Agent.ID.make(AGENT) }).pipe(Effect.option)
+          const session = yield* ctx.session.get({ sessionID }).pipe(Effect.option)
+          return hasShellDeny([
+            Option.isSome(agent) ? agent.value.data.permissions : [],
+            Option.isSome(session) ? (session.value.permissions ?? []) : [],
+          ])
+        })
+
+      const askPermission = async (
+        sessionID: string,
+        _request: unknown,
+        toolCall: ToolCallContext,
+      ): Promise<PermissionDecision> => {
+        const sid = sessionID as Session.ID
+        const plan = planPermission(toolCall, location)
+        if (plan.opaqueShell) {
+          const blocked = await run(checkOpaqueShellDeny(sid)).catch(() => false)
+          if (blocked) {
+            return {
+              outcome: "blocked",
+              reason: `Shell command cannot be analyzed safely (${plan.opaqueShell.reason}) while a shell deny rule is configured.`,
+            }
+          }
+        }
+        for (const step of plan.steps) {
+          const exit = await runExit(
+            ctx.permission.assert({
+              sessionID: sid,
+              agent: Agent.ID.make(AGENT),
+              action: step.action,
+              resources: [...step.resources],
+              save: step.save ? [...step.save] : undefined,
+              metadata: step.metadata,
+            }),
+          )
+          if (Exit.isFailure(exit)) return classifyPermissionCause(exit.cause)
+        }
+        return { outcome: "allow" }
+      }
 
       yield* ctx.aisdk.hook(
         "sdk",
         (evt) =>
           Effect.sync(() => {
             if (evt.package !== PACKAGE) return
-            const permissions = {
-              ask: (sessionID: string, request: RequestPermissionRequest) =>
-                run(
-                  ctx.permission
-                    .assert({
-                      sessionID: sessionID as Session.ID,
-                      agent: Agent.ID.make(AGENT),
-                      action: "agy",
-                      resources: [resource(request)],
-                      // "Allow always" remembers this exact command; a wildcard would also cover chained commands.
-                      save: [resource(request)],
-                      metadata: { kind: request.toolCall.kind, input: request.toolCall.rawInput },
-                    })
-                    .pipe(
-                      Effect.as(true),
-                      Effect.orElseSucceed(() => false),
-                    ),
-                ),
-            }
-            evt.sdk = { languageModel: (modelID: string) => new AgyModel(modelID, agy, permissions) }
+            evt.sdk = { languageModel: (modelID: string) => new AgyModel(modelID, agy, { ask: askPermission }) }
           }),
         { providerID: Provider.ID.make(PROVIDER) },
-      )
-
-      // Read-only shell commands skip the prompt. Deny rules are checked before this hook, so they still apply.
-      yield* ctx.permission.hook("evaluate", (event) =>
-        Effect.sync(() => {
-          if (event.action !== "agy" || event.effect !== "ask") return
-          if (event.metadata?.kind === "execute" && event.resources.every(readOnly)) event.effect = "allow"
-        }),
       )
 
       yield* ctx.session.hook(
@@ -146,5 +179,3 @@ export default Plugin.define({
       )
     }),
 })
-
-const resource = (request: RequestPermissionRequest) => request.toolCall.title ?? request.toolCall.kind ?? "tool"
