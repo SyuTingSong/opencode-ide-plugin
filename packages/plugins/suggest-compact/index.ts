@@ -11,6 +11,18 @@ import { Effect, Ref, Schema } from "effect"
 
 export const DEFAULT_MIN_TOKENS = 100_000
 export const DEFAULT_COOLDOWN_STEPS = 15
+export const DESCRIPTION_VERSION = "turn-start-v1"
+
+const description = [
+  "Suggest compacting this session's context when a finished stage will not be needed in detail for what comes next.",
+  "Two allowed moments: (a) At the start of a turn, before your first tool call, check whether the user's new request is a different topic, repository, directory, or phase from the previous turn.",
+  "If it is, call this first, alone is fine, then continue with the new work in this turn.",
+  "(b) Mid-task, when a stage just closed and the next stage is clearly different, call it in the same step as the next stage's first real tool call.",
+  "Do not call it as the last action of a turn: after calling it you must keep working, and the engine ignores a solo call made after the first step of a turn.",
+  "Do not call it when the new request continues the same topic, in a subagent task, in a polling or watch loop, more than once per turn, mid-debugging, or right after a checkpoint.",
+  "The engine may ignore a suggestion below a context threshold or during cooldown; that is not a rejection.",
+  "Self-check: with the new request in view, will the finished stage's details be needed for what comes next? If not, compact.",
+].join(" ")
 
 // Env knobs keep the MVP thresholds tunable without a rebuild.
 const envNumber = (name: string, fallback: number) => {
@@ -40,16 +52,17 @@ const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
 
 // The reply tells the model where it stands against the gates and asks it to
 // keep working: a bare acknowledgement read as a turn-ending ritual.
+const acceptance =
+  "The engine applies it only at the start of a turn or when paired with a real tool call in the same step; a turn-end call is ignored."
 const reply = (state: Observed | undefined, minTokens: number, cooldownSteps: number) => {
   const keepWorking = "Continue working; do not suggest again for this stage."
-  const checkpoint = "Compaction runs before your next step and you will see a `<conversation-checkpoint>`."
-  if (state === undefined) return `Recorded. If accepted, ${checkpoint.toLowerCase()} ${keepWorking}`
+  if (state === undefined) return `Recorded. ${acceptance} ${keepWorking}`
   const context = `context ≈ ${thousands(state.estTokens)}`
   if (state.stepsSinceCompaction !== undefined && state.stepsSinceCompaction < cooldownSteps)
     return `Recorded, but ignored: the last compaction was ${state.stepsSinceCompaction} steps ago (cooldown ${cooldownSteps}; ${context}). ${keepWorking}`
   if (state.estTokens < minTokens)
     return `Recorded, but ignored (${context}; suggestions below ${thousands(minTokens)} are not acted on). ${keepWorking}`
-  return `Recorded (${context}). ${checkpoint} ${keepWorking}`
+  return `Recorded (${context}). ${acceptance} ${keepWorking}`
 }
 
 export default define({
@@ -69,8 +82,7 @@ export default define({
           // Without options, a plugin tool defaults into the Code Mode catalog
           // and is callable only through `execute`; keep this one native.
           options: { codemode: false },
-          description:
-            "Suggest compacting this session's context so the work ahead runs on a summary instead of the full history. Call it at one of two moments, always in parallel with a real tool call in the same step, never as the only call of a step: (a) Mid-task, when a stage just closed (MR pushed and verified, a subagent's result checked, a migration step done) and the next stage does not need that stage's details: issue it together with the first tool call of the next stage. (b) At the start of a turn, when the user moves to a new topic, repository or phase: issue it together with your first tool call. Never call it at the end of a turn: the session may not continue, and it is never a substitute for your final answer to the user. Never call it in a subagent task, inside a polling or watch loop, more than once per turn, mid-debugging or mid-review with unapplied findings, or right after a `<conversation-checkpoint>`. Self-check: if this session restarted now with a 10-line summary plus the files, MRs and plans on disk, could the next stage proceed without loss?",
+          description,
           input: Schema.Struct({}),
           output: Schema.Struct({ received: Schema.Boolean }),
           execute: (_, context) =>
@@ -93,6 +105,10 @@ export default define({
       )
       .pipe(Effect.orDie)
 
+    // A stale module loads this line without the current version when a local
+    // plugin is symlinked; the log makes an outdated description visible.
+    yield* Effect.logInfo("suggest-compact registered", { descriptionVersion: DESCRIPTION_VERSION })
+
     yield* ctx.session.hook("step", (event) =>
       Effect.gen(function* () {
         // Cooldown counts provider steps recorded after the last completed
@@ -105,6 +121,19 @@ export default define({
         yield* Ref.update(latest, (map) => new Map(map).set(event.sessionID, { estTokens, stepsSinceCompaction }))
         // Leave an already-requested compaction alone and keep any pending signal.
         if (event.result?.compact) return
+        // A suggestion recorded after the previous turn ended is stale: only a
+        // call made as the first action of a turn (its next boundary is step 2)
+        // or one paired with a real tool call in the same step is acted on. The
+        // end-of-turn call is discarded instead of compacting before the answer.
+        if (event.step === 1) {
+          yield* Ref.update(pending, (set) => {
+            if (!set.has(event.sessionID)) return set
+            const next = new Set(set)
+            next.delete(event.sessionID)
+            return next
+          })
+          return
+        }
         // A rejected suggestion is consumed; the model may suggest again later.
         const requested = yield* Ref.modify(pending, (set) => {
           const has = set.has(event.sessionID)
@@ -115,16 +144,31 @@ export default define({
         })
         if (!requested) return
 
+        // The call is the latest assistant message in the projected history;
+        // the boundary after a first-step call is step 2.
+        const suggestion = event.entries.findLast(
+          (entry) =>
+            entry.type === "assistant" &&
+            entry.content.some((part) => part.type === "tool" && part.name === "suggest_compact"),
+        )
+        const paired =
+          suggestion?.type === "assistant" &&
+          suggestion.content.some((part) => part.type === "tool" && part.name !== "suggest_compact")
+        const turnStart = event.step === 2
+        const allowed = turnStart || paired
         const inCooldown = stepsSinceCompaction !== undefined && stepsSinceCompaction < cooldownSteps
-        const approved = !inCooldown && estTokens >= minTokens
+        const accepted = allowed && !inCooldown && estTokens >= minTokens
         yield* Effect.logInfo("suggest_compact evaluated", {
           sessionID: event.sessionID,
           step: event.step,
+          agent: event.agent,
           estTokens,
-          approved,
+          approved: accepted,
           stepsSinceCompaction,
+          turnStart,
+          paired,
         })
-        if (!approved) return
+        if (!accepted) return
         // The engine reuses its safe compaction path; "suggest" keeps parity
         // with the reason it surfaced before the migration.
         event.result = { compact: true, reason: "suggest" }

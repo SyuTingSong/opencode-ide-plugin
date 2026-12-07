@@ -52,7 +52,9 @@ async function boot(env: Record<string, string> = {}) {
 const toolContext = { sessionID: "ses_test", agent: "build", messageID: "msg_1", id: "c1", progress: () => Effect.void }
 
 const record = async (host: Awaited<ReturnType<typeof boot>>): Promise<{ _tag: string; value?: unknown }> => {
-  const tool = host.tools.get("suggest_compact") as { execute: (input: unknown, ctx: unknown) => Effect.Effect<unknown, unknown> }
+  const tool = host.tools.get("suggest_compact") as {
+    execute: (input: unknown, ctx: unknown) => Effect.Effect<unknown, unknown>
+  }
   return await Effect.runPromiseExit(tool.execute({}, toolContext))
 }
 
@@ -88,7 +90,18 @@ const boundary = async (host: Awaited<ReturnType<typeof boot>>, event: SessionSt
 
 const compactionEntry = (id: string, status = "completed") => ({ type: "compaction", id, status, time: { created: 0 } })
 
-const assistantEntry = (id: string) => ({ type: "assistant", id, time: { created: 0 } })
+const assistantEntry = (id: string, tools: ReadonlyArray<string> = []) => ({
+  type: "assistant",
+  id,
+  time: { created: 0 },
+  content: tools.map((name, index) => ({
+    type: "tool",
+    id: `${id}_tool${index}`,
+    name,
+    state: { status: "completed", input: {}, content: [{ type: "text", text: "" }] },
+    time: { created: 0 },
+  })),
+})
 
 /** A projected history: the compaction anchor followed by `steps` provider steps. */
 const after = (compactionID: string, steps: number, ...tail: ReadonlyArray<unknown>) => [
@@ -107,6 +120,10 @@ describe("suggest-compact", () => {
     expect((host.tools.get("suggest_compact") as { options?: { codemode: boolean } }).options).toEqual({
       codemode: false,
     })
+    const description = (host.tools.get("suggest_compact") as { description: string }).description
+    expect(description).toContain("start of a turn")
+    expect(description).toContain("alone is fine")
+    expect(description).not.toContain("always in parallel")
     expect(host.stepHooks).toHaveLength(1)
   })
 
@@ -131,10 +148,10 @@ describe("suggest-compact", () => {
     const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "1000" })
     await record(host)
 
-    let event = await boundary(host, step({ n: 1, chars: 100 }))
+    let event = await boundary(host, step({ n: 2, contextTokens: 100 }))
     expect(event.result?.compact).toBeUndefined()
 
-    event = await boundary(host, step({ n: 2, chars: 10_000 }))
+    event = await boundary(host, step({ n: 3, contextTokens: 10_000 }))
     expect(event.result?.compact).toBeUndefined()
   })
 
@@ -144,7 +161,7 @@ describe("suggest-compact", () => {
 
     // 40k chars would read as ~10k tokens under the serialized-length heuristic;
     // the engine's number says 900 and must decide.
-    let event = await boundary(host, step({ n: 1, chars: 40_000, contextTokens: 900 }))
+    let event = await boundary(host, step({ n: 2, chars: 40_000, contextTokens: 900 }))
     expect(event.result?.compact).toBeUndefined()
 
     await record(host)
@@ -157,7 +174,7 @@ describe("suggest-compact", () => {
     await record(host)
 
     const event = await boundary(host, {
-      ...step({ n: 1, chars: 10_000 }),
+      ...step({ n: 2, chars: 10_000 }),
       contextTokens: undefined,
     } as unknown as SessionStep)
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
@@ -167,11 +184,11 @@ describe("suggest-compact", () => {
     const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
 
     await record(host)
-    let event = await boundary(host, step({ n: 4, chars: 1_000, entries: after("msg_c", 1) }))
+    let event = await boundary(host, step({ n: 2, chars: 1_000, entries: after("msg_c", 1) }))
     expect(event.result?.compact).toBeUndefined()
 
     await record(host)
-    event = await boundary(host, step({ n: 5, chars: 1_000, entries: after("msg_c", 2) }))
+    event = await boundary(host, step({ n: 2, chars: 1_000, entries: after("msg_c", 2) }))
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
   })
 
@@ -182,7 +199,7 @@ describe("suggest-compact", () => {
     const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
 
     await record(host)
-    const event = await boundary(host, step({ n: 9, chars: 1_000, entries: after("msg_c", 4) }))
+    const event = await boundary(host, step({ n: 2, chars: 1_000, entries: after("msg_c", 4) }))
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
   })
 
@@ -190,28 +207,28 @@ describe("suggest-compact", () => {
     const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
 
     await record(host)
-    let event = await boundary(host, step({ n: 12, chars: 1_000, entries: after("msg_old", 5) }))
+    let event = await boundary(host, step({ n: 2, chars: 1_000, entries: after("msg_old", 5) }))
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
 
     await record(host)
-    event = await boundary(host, step({ n: 13, chars: 1_000, entries: after("msg_new", 0) }))
+    event = await boundary(host, step({ n: 2, chars: 1_000, entries: after("msg_new", 0) }))
     expect(event.result?.compact).toBeUndefined()
   })
 
   test("measures cooldown from history, so a restart keeps the window", async () => {
     const first = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
     await record(first)
-    await boundary(first, step({ n: 4, chars: 1_000, entries: after("msg_c", 1) }))
+    await boundary(first, step({ n: 2, chars: 1_000, entries: after("msg_c", 1) }))
 
     // A restarted plugin instance has empty in-memory state, yet the same
     // history yields the same window regardless of run-local step numbers.
     const restarted = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
     await record(restarted)
-    let event = await boundary(restarted, step({ n: 1, chars: 1_000, entries: after("msg_c", 1) }))
+    let event = await boundary(restarted, step({ n: 2, chars: 1_000, entries: after("msg_c", 1) }))
     expect(event.result?.compact).toBeUndefined()
 
     await record(restarted)
-    event = await boundary(restarted, step({ n: 1, chars: 1_000, entries: after("msg_c", 2) }))
+    event = await boundary(restarted, step({ n: 2, chars: 1_000, entries: after("msg_c", 2) }))
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
   })
 
@@ -219,11 +236,14 @@ describe("suggest-compact", () => {
     const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100", OPENCODE_SUGGEST_COOLDOWN_STEPS: "2" })
 
     await record(host)
-    const event = await boundary(host, step({
-      n: 6,
-      chars: 1_000,
-      entries: [...after("msg_old", 4), compactionEntry("msg_failed", "failed"), assistantEntry("msg_latest")],
-    }))
+    const event = await boundary(
+      host,
+      step({
+        n: 2,
+        chars: 1_000,
+        entries: [...after("msg_old", 4), compactionEntry("msg_failed", "failed"), assistantEntry("msg_latest")],
+      }),
+    )
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
   })
 
@@ -235,6 +255,50 @@ describe("suggest-compact", () => {
     expect(event.result).toEqual(suggestion)
     event = await boundary(host, step({ n: 2, chars: 1_000 }))
     expect(event.result).toEqual({ compact: true, reason: "suggest" })
+  })
+
+  test("accepts a first-step suggestion at the start of a turn", async () => {
+    const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100" })
+    await record(host)
+
+    const event = await boundary(
+      host,
+      step({ n: 2, chars: 1_000, entries: [assistantEntry("msg_s", ["suggest_compact"])] }),
+    )
+    expect(event.result).toEqual({ compact: true, reason: "suggest" })
+  })
+
+  test("drops a solo suggestion made after the first step of a turn", async () => {
+    const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100" })
+    await record(host)
+
+    const event = await boundary(
+      host,
+      step({ n: 4, chars: 1_000, entries: [assistantEntry("msg_s", ["suggest_compact"])] }),
+    )
+    expect(event.result?.compact).toBeUndefined()
+  })
+
+  test("accepts a mid-turn suggestion paired with a real tool", async () => {
+    const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100" })
+    await record(host)
+
+    const event = await boundary(
+      host,
+      step({ n: 4, chars: 1_000, entries: [assistantEntry("msg_s", ["suggest_compact", "read"])] }),
+    )
+    expect(event.result).toEqual({ compact: true, reason: "suggest" })
+  })
+
+  test("drops a suggestion left over from a turn that ended", async () => {
+    const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100" })
+    await record(host)
+
+    let event = await boundary(host, step({ n: 1, chars: 1_000 }))
+    expect(event.result?.compact).toBeUndefined()
+
+    event = await boundary(host, step({ n: 2, chars: 1_000 }))
+    expect(event.result?.compact).toBeUndefined()
   })
 
   describe("tool reply", () => {
@@ -265,13 +329,13 @@ describe("suggest-compact", () => {
       expect(reply).toContain("cooldown 5")
     })
 
-    test("announces the checkpoint when the suggestion would be accepted", async () => {
+    test("states the turn-start or paired rule when the suggestion would be accepted", async () => {
       const host = await boot({ OPENCODE_SUGGEST_MIN_TOKENS: "100000" })
       await boundary(host, step({ n: 1, contextTokens: 172_000 }))
       const reply = await content(host)
       expect(reply).toContain("172k")
-      expect(reply).toContain("<conversation-checkpoint>")
-      expect(reply).not.toContain("ignored")
+      expect(reply).toContain("start of a turn")
+      expect(reply).not.toContain("Recorded, but ignored")
     })
 
     test("keeps observing the context while a compaction is already requested", async () => {
