@@ -35,7 +35,9 @@ Resolve them file by file:
 
 Then re-run the script; it resumes at the build phase.
 
-The branch is force-pushed to the fork only if the user asks to sync it: `git push --force-with-lease origin suggest-compact`.
+The branch is force-pushed to the fork only if the user asks to sync it: `git push --force-with-lease --no-verify origin suggest-compact`.
+
+Do not run that push unasked, and do not mention it only as inline text: end the turn with it as a `bash` code block so the user gets a Run button. The same applies to any other command the user must confirm or run themselves. When the lease reports `stale info`, fetch the remote branch first, then push again — the lease needs the current remote ref.
 
 Notes:
 
