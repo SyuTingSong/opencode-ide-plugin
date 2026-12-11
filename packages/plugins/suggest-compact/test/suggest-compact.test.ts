@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer, Schedule, Schema } from "effect"
 import { ChatCompletions } from "@opencode/ai/apis"
-import { StreamEvent, type LLMRequest } from "@opencode/ai/effect"
+import { AIError, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -36,6 +36,7 @@ import SuggestCompact, {
   evaluateGate,
   parseOptions,
   type GateMessage,
+  type GateModelRef,
   type GateTokens,
   type Proposal,
 } from "../index"
@@ -53,6 +54,8 @@ const tokens = (input: number, extra: Partial<Omit<GateTokens, "cache">> & { rea
 const assistantMsg = (
   id: string,
   options: {
+    agent?: string
+    model?: GateModelRef
     tokens?: GateTokens
     error?: unknown
     tools?: ReadonlyArray<{ id: string; name: string; status: string }>
@@ -60,6 +63,8 @@ const assistantMsg = (
 ): GateMessage => ({
   id,
   type: "assistant",
+  agent: options.agent,
+  model: options.model,
   content: (options.tools ?? []).map((tool) => ({
     type: "tool",
     id: tool.id,
@@ -87,14 +92,23 @@ const makeHistory = (
   lastTools: ReadonlyArray<{ id: string; name: string; status: string }> = [
     { id: "call_suggest", name: TOOL_NAME, status: "completed" },
   ],
-): GateMessage[] => {
-  const list: GateMessage[] = [{ id: "msg_user_0", type: "user" }]
-  for (let i = 1; i < completedCount; i++) {
-    list.push(assistantMsg(`msg_a_${i}`, { tokens: tokens(10_000 * i) }))
-  }
-  list.push(assistantMsg("msg_last", { tokens: lastTokens, tools: lastTools }))
-  return list
-}
+  identity: { agent?: string; model?: GateModelRef } = {},
+): GateMessage[] => [
+  { id: "msg_user_0", type: "user" },
+  ...Array.from({ length: Math.max(0, completedCount - 1) }, (_, index) =>
+    assistantMsg(`msg_a_${index + 1}`, {
+      agent: identity.agent,
+      model: identity.model,
+      tokens: tokens(10_000 * (index + 1)),
+    }),
+  ),
+  assistantMsg("msg_last", {
+    agent: identity.agent,
+    model: identity.model,
+    tokens: lastTokens,
+    tools: lastTools,
+  }),
+]
 
 describe("suggest-compact unit gating", () => {
   test("parseOptions falls back to defaults and merges valid partial overrides", () => {
@@ -218,9 +232,11 @@ describe("suggest-compact unit gating", () => {
     const proposal = makeProposal()
 
     // Cooldown: subagent needs 8 completed non-error assistant steps.
+    const sevenCompleted = makeHistory(7, tokens(250_000))
     const withErroredStep = [
-      ...makeHistory(7, tokens(250_000)),
+      ...sevenCompleted.slice(0, -1),
       assistantMsg("msg_err", { error: { type: "provider.rate-limit" } }),
+      sevenCompleted[sevenCompleted.length - 1],
     ]
     expect(
       evaluateGate({
@@ -319,6 +335,127 @@ describe("suggest-compact unit gating", () => {
         options: DEFAULTS,
       }),
     ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+
+    // Stale proposal when its own assistant errored.
+    const erroredProposalHistory = [
+      ...makeHistory(8, tokens(250_000)).slice(0, -1),
+      assistantMsg("msg_last", {
+        tokens: tokens(250_000),
+        error: { type: "provider.rate-limit" },
+        tools: [{ id: "call_suggest", name: TOOL_NAME, status: "completed" }],
+      }),
+    ]
+    expect(
+      evaluateGate({
+        proposal,
+        messages: erroredProposalHistory,
+        isSubagent: true,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+
+    // Stale proposal when superseded by newer user, synthetic, or assistant messages.
+    for (const trailing of [
+      { id: "msg_user_later", type: "user" },
+      { id: "msg_synth_later", type: "synthetic" },
+      assistantMsg("msg_assistant_later", { tokens: tokens(260_000) }),
+    ]) {
+      expect(
+        evaluateGate({
+          proposal,
+          messages: [...makeHistory(8, tokens(250_000)), trailing],
+          isSubagent: true,
+          modelLimit: { context: 1_000_000 },
+          step: 9,
+          options: DEFAULTS,
+        }),
+      ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+    }
+
+    // Trailing idle marker keeps restart-recovery proposals valid.
+    expect(
+      evaluateGate({
+        proposal,
+        messages: [...makeHistory(8, tokens(250_000)), { id: "msg_idle", type: "idle" }],
+        isSubagent: true,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: true })
+  })
+
+  test("ignores token measurements from a different model, variant, or agent", () => {
+    const proposal = makeProposal()
+    const model: GateModelRef = { providerID: "test", id: "compact-model", variant: "high" }
+    const messages = makeHistory(8, tokens(250_000), undefined, { agent: "build", model })
+
+    expect(
+      evaluateGate({
+        proposal,
+        messages,
+        isSubagent: true,
+        agent: "build",
+        model,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: true, currentTokens: 250_000 })
+
+    expect(
+      evaluateGate({
+        proposal,
+        messages,
+        isSubagent: true,
+        agent: "build",
+        model: { providerID: "test", id: "other-model", variant: "high" },
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+
+    expect(
+      evaluateGate({
+        proposal,
+        messages,
+        isSubagent: true,
+        agent: "build",
+        model: { providerID: "other", id: "compact-model", variant: "high" },
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+
+    expect(
+      evaluateGate({
+        proposal,
+        messages,
+        isSubagent: true,
+        agent: "build",
+        model: { providerID: "test", id: "compact-model", variant: "low" },
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+
+    expect(
+      evaluateGate({
+        proposal,
+        messages,
+        isSubagent: true,
+        agent: "plan",
+        model,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
   })
 
   test("rejects concurrent tool failures and enforces requireExclusiveStep", () => {
@@ -489,13 +626,19 @@ const registerHelperTools = (location: Location.Ref) =>
     }).pipe(Effect.provide(Layer.succeedContext(loc)))
   })
 
-const mountPlugin = (location: Location.Ref, options: Record<string, unknown> = {}) =>
+type AdaptedContext = Parameters<ReturnType<typeof fromPromise>["effect"]>[0]
+
+const mountPlugin = (
+  location: Location.Ref,
+  options: Record<string, unknown> = {},
+  wrapContext?: (ctx: AdaptedContext) => AdaptedContext,
+) =>
   Effect.gen(function* () {
     const sdk = yield* SdkPlugins.Service
     const adapted = fromPromise(SuggestCompact)
     yield* sdk.register({
       id: adapted.id,
-      effect: (ctx) => adapted.effect({ ...ctx, options }),
+      effect: (ctx) => adapted.effect(wrapContext ? wrapContext({ ...ctx, options }) : { ...ctx, options }),
     })
     const locations = yield* LocationServiceMap.Service
     const loc = yield* locations.contextEffect(location)
@@ -537,8 +680,8 @@ const userTexts = (request: LLMRequest) =>
 describe("suggest-compact runtime integration", () => {
   it.live("compacts at step.before with focus prompt while preserving prompt cache system prefix", () =>
     Effect.gen(function* () {
-      const { session, location } = yield* createSession()
-      yield* mountPlugin(location, {
+      const created = yield* createSession()
+      yield* mountPlugin(created.location, {
         primary: { minTokens: 100_000, minRatio: 0.3, cooldownSteps: 2 },
       })
 
@@ -571,8 +714,8 @@ describe("suggest-compact runtime integration", () => {
       )
 
       const sessions = yield* Session.Service
-      yield* sessions.prompt({ sessionID: session.id, text: "Execute multi-phase task" })
-      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Execute multi-phase task" })
+      yield* sessions.wait(created.session.id)
 
       expect(requests).toHaveLength(4)
       // System prompt is identical across Step 1, Step 2, Compaction (Request 2), and Step 3 -> cache prefix intact.
@@ -590,7 +733,7 @@ describe("suggest-compact runtime integration", () => {
       // Next step starts from the compacted checkpoint.
       expect(userTexts(requests[3])[0]).toContain("<summary>\n## Objective\n- Phase 1 done, now verify phase 2\n</summary>")
 
-      const activeContext = yield* sessions.context(session.id)
+      const activeContext = yield* sessions.context(created.session.id)
       expect(activeContext).toMatchObject([
         { type: "compaction", status: "completed", reason: "manual" },
         { type: "assistant", content: [{ type: "text", text: "Phase 2 complete" }] },
@@ -601,8 +744,8 @@ describe("suggest-compact runtime integration", () => {
 
   it.live("rejects compaction when a concurrent tool fails or runs alongside suggest_compaction", () =>
     Effect.gen(function* () {
-      const { session, location } = yield* createSession()
-      yield* mountPlugin(location, {
+      const created = yield* createSession()
+      yield* mountPlugin(created.location, {
         primary: { minTokens: 50_000, minRatio: 0.3, cooldownSteps: 1 },
         requireExclusiveStep: true,
         rejectBackoffSteps: 0,
@@ -652,11 +795,11 @@ describe("suggest-compact runtime integration", () => {
       )
 
       const sessions = yield* Session.Service
-      yield* sessions.prompt({ sessionID: session.id, text: "Test concurrent races" })
-      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Test concurrent races" })
+      yield* sessions.wait(created.session.id)
 
       expect(requests).toHaveLength(3)
-      const activeContext = yield* sessions.context(session.id)
+      const activeContext = yield* sessions.context(created.session.id)
       expect(activeContext.some((message) => message.type === "compaction")).toBe(false)
       expect(JSON.stringify(requests[1].messages)).toContain("shell failed")
     }),
@@ -664,15 +807,15 @@ describe("suggest-compact runtime integration", () => {
 
   it.live("applies subagent thresholds for child sessions and primary thresholds for root sessions", () =>
     Effect.gen(function* () {
-      const { session: parent, location } = yield* createSession()
+      const created = yield* createSession()
       const sessions = yield* Session.Service
       const child = yield* sessions.create({
-        parentID: parent.id,
+        parentID: created.session.id,
         title: "Subagent session",
         agent: Agent.ID.make("build"),
         model: modelRef,
       })
-      yield* mountPlugin(location, {
+      yield* mountPlugin(created.location, {
         subagent: { minTokens: 100_000, minRatio: 0.25, cooldownSteps: 1 },
         primary: { minTokens: 200_000, minRatio: 0.3, cooldownSteps: 1 },
       })
@@ -715,9 +858,9 @@ describe("suggest-compact runtime integration", () => {
         TestLLM.text("Parent finished without compaction", "parent-final"),
       ]
       yield* TestLLM.Test.use((llm) => llm.serve(() => parentResponses.shift() ?? TestLLM.text("Done", "done")))
-      yield* sessions.prompt({ sessionID: parent.id, text: "Parent work" })
-      yield* sessions.wait(parent.id)
-      expect((yield* sessions.context(parent.id)).some((message) => message.type === "compaction")).toBe(false)
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Parent work" })
+      yield* sessions.wait(created.session.id)
+      expect((yield* sessions.context(created.session.id)).some((message) => message.type === "compaction")).toBe(false)
 
       // 150k tokens: above subagent (100k) so child DOES compact.
       const childResponses = queueFor(150_000, "child-compacted")
@@ -730,7 +873,7 @@ describe("suggest-compact runtime integration", () => {
 
   it.live("recovers a persisted proposal from plugin storage after plugin reload", () =>
     Effect.gen(function* () {
-      const { session, location } = yield* createSession()
+      const created = yield* createSession()
       const sessions = yield* Session.Service
       const kv = yield* KV.Service
       const storage = PluginHost.storage(kv, SuggestCompact.id)
@@ -741,15 +884,15 @@ describe("suggest-compact runtime integration", () => {
         TestLLM.textWithUsage("Seed done", "seed-done", 160_000),
       ]
       yield* TestLLM.Test.use((llm) => llm.serve(() => seedResponses.shift() ?? TestLLM.text("Done", "done")))
-      yield* sessions.prompt({ sessionID: session.id, text: "Initial work" })
-      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Initial work" })
+      yield* sessions.wait(created.session.id)
 
-      const seededContext = yield* sessions.context(session.id)
+      const seededContext = yield* sessions.context(created.session.id)
       const assistant = seededContext.findLast((message) => message.type === "assistant")
       if (!assistant) throw new Error("Expected assistant message in seeded context")
 
       // Simulate a restart: proposal exists only in ctx.storage before a fresh plugin instance mounts.
-      yield* storage.set(`proposal:${session.id}`, {
+      yield* storage.set(`proposal:${created.session.id}`, {
         assistantMessageID: assistant.id,
         toolCallID: "call_recovered",
         kind: "topic_switch",
@@ -759,7 +902,7 @@ describe("suggest-compact runtime integration", () => {
       })
 
       // Mount a fresh plugin instance with empty in-memory maps.
-      yield* mountPlugin(location, {
+      yield* mountPlugin(created.location, {
         topicSwitch: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
         requireExclusiveStep: false,
       })
@@ -776,14 +919,261 @@ describe("suggest-compact runtime integration", () => {
         }),
       )
 
-      yield* sessions.prompt({ sessionID: session.id, text: "Unrelated new topic" })
-      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Unrelated new topic" })
+      yield* sessions.wait(created.session.id)
 
       expect(requests).toHaveLength(2)
       expect(userTexts(requests[0]).some((text) => text.includes("Compaction focus (topic switch):"))).toBe(true)
       expect(userTexts(requests[1])[0]).toContain("Recovered compaction summary")
       expect(userTexts(requests[1])).toContain("Unrelated new topic")
-      expect(yield* storage.get(`proposal:${session.id}`)).toBeUndefined()
+      expect(yield* storage.get(`proposal:${created.session.id}`)).toBeUndefined()
+    }),
+  )
+
+  it.live("rejects an abandoned proposal after a retryable stream failure recovers on a new assistant", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      const sessions = yield* Session.Service
+      const kv = yield* KV.Service
+      const storage = PluginHost.storage(kv, SuggestCompact.id)
+
+      yield* mountPlugin(created.location, {
+        primary: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
+        requireExclusiveStep: true,
+      })
+
+      const retryable = new AIError({
+        reason: new AIError.RateLimit({ message: "Rate limited", retryAfterMs: 1 }),
+      })
+      const responses = [
+        TestLLM.failAfter(
+          retryable,
+          StreamEvent.toolCall({
+            id: "call_abandoned",
+            name: TOOL_NAME,
+            input: {
+              kind: "phase_complete",
+              completed: "Abandoned step",
+              next_work: "Should not compact",
+            },
+          }),
+        ),
+        toolCallWithUsage([{ id: "call_echo", name: "echo", input: { text: "recovered step" } }], 180_000),
+        TestLLM.text("Recovered work finished", "recovered-final"),
+      ]
+      yield* TestLLM.Test.use((llm) => llm.serve(() => responses.shift() ?? TestLLM.text("Done", "done")))
+
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Run retryable step" })
+      yield* sessions.wait(created.session.id)
+
+      const activeContext = yield* sessions.context(created.session.id)
+      expect(activeContext.some((message) => message.type === "compaction")).toBe(false)
+      expect(yield* storage.get(`proposal:${created.session.id}`)).toBeUndefined()
+    }),
+  )
+
+  it.live("rejects a stale persisted proposal superseded by newer conversation after plugin reload", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      const sessions = yield* Session.Service
+      const kv = yield* KV.Service
+      const storage = PluginHost.storage(kv, SuggestCompact.id)
+
+      const seedResponses = [
+        TestLLM.textWithUsage("Earlier answer", "earlier-answer", 160_000),
+        TestLLM.textWithUsage("Newer answer", "newer-answer", 180_000),
+      ]
+      yield* TestLLM.Test.use((llm) => llm.serve(() => seedResponses.shift() ?? TestLLM.text("Done", "done")))
+      yield* sessions.prompt({ sessionID: created.session.id, text: "First turn" })
+      yield* sessions.wait(created.session.id)
+
+      const firstContext = yield* sessions.context(created.session.id)
+      const earlierAssistant = firstContext.findLast((message) => message.type === "assistant")
+      if (!earlierAssistant) throw new Error("Expected earlier assistant message")
+
+      // Newer conversation happens before the plugin reloads.
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Second turn" })
+      yield* sessions.wait(created.session.id)
+
+      yield* storage.set(`proposal:${created.session.id}`, {
+        assistantMessageID: earlierAssistant.id,
+        toolCallID: "call_stale",
+        kind: "topic_switch",
+        completed: "Obsolete topic",
+        next_work: "Obsolete work",
+        recordedAt: Date.now(),
+      })
+
+      yield* mountPlugin(created.location, {
+        topicSwitch: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
+        requireExclusiveStep: false,
+      })
+
+      const requests: LLMRequest[] = []
+      yield* TestLLM.Test.use((llm) =>
+        llm.serve((request) => {
+          requests.push(request)
+          return TestLLM.text("Third turn reply", "third-reply")
+        }),
+      )
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Third turn" })
+      yield* sessions.wait(created.session.id)
+
+      expect(requests).toHaveLength(1)
+      expect((yield* sessions.context(created.session.id)).some((message) => message.type === "compaction")).toBe(false)
+      expect(yield* storage.get(`proposal:${created.session.id}`)).toBeUndefined()
+    }),
+  )
+
+  it.live("skips repeat suggestions during active backoff without compacting", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      const sessions = yield* Session.Service
+      yield* mountPlugin(created.location, {
+        primary: { minTokens: 200_000, minRatio: 0.3, cooldownSteps: 1 },
+        rejectBackoffSteps: 3,
+      })
+
+      const requests: LLMRequest[] = []
+      const responses = [
+        // Step 1: below threshold (100k < 200k) -> recorded, then rejected at step.before (sets backoff).
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_1",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Early phase",
+                next_work: "Continue",
+              },
+            },
+          ],
+          100_000,
+        ),
+        // Step 2: above threshold (250k) but within backoff window -> skipped in-tool.
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_2",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Immediate retry",
+                next_work: "Continue",
+              },
+            },
+          ],
+          250_000,
+        ),
+        TestLLM.text("Finished without compacting", "backoff-final"),
+      ]
+      yield* TestLLM.Test.use((llm) =>
+        llm.serve((request) => {
+          requests.push(request)
+          return responses.shift() ?? TestLLM.text("Done", "done")
+        }),
+      )
+
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Test repeat backoff" })
+      yield* sessions.wait(created.session.id)
+
+      expect(requests).toHaveLength(3)
+      expect(JSON.stringify(requests[2].messages)).toContain(
+        "Compaction suggestion skipped (a recent suggestion was declined)",
+      )
+      expect((yield* sessions.context(created.session.id)).some((message) => message.type === "compaction")).toBe(false)
+    }),
+  )
+
+  it.live("avoids per-step KV reads when no proposal exists and preserves proposals across transient compact failures", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      const sessions = yield* Session.Service
+      const kv = yield* KV.Service
+      const storage = PluginHost.storage(kv, SuggestCompact.id)
+
+      let storageGets = 0
+      let failCompactOnce = true
+      let proposalAfterTransientFailure: unknown
+
+      yield* mountPlugin(
+        created.location,
+        {
+          primary: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
+        },
+        (ctx) => ({
+          ...ctx,
+          storage: {
+            ...ctx.storage,
+            get: (key) => {
+              storageGets++
+              return ctx.storage.get(key)
+            },
+          },
+          session: {
+            ...ctx.session,
+            compact: (input) => {
+              if (failCompactOnce) {
+                failCompactOnce = false
+                return Effect.die("transient compact failure")
+              }
+              return ctx.session.compact(input)
+            },
+            hook: ((name: string, callback: (event: unknown) => Effect.Effect<void>, options?: unknown) =>
+              ctx.session.hook(
+                name as never,
+                ((event: unknown) =>
+                  Effect.gen(function* () {
+                    if (name === "context" && !failCompactOnce && proposalAfterTransientFailure === undefined) {
+                      proposalAfterTransientFailure = yield* storage.get(`proposal:${created.session.id}`)
+                    }
+                    yield* callback(event)
+                  })) as never,
+                options as never,
+              )) as AdaptedContext["session"]["hook"],
+          },
+        }),
+      )
+
+      // Step 1-2 without proposals: verify zero storage.get lookups.
+      const normalResponses = [
+        toolCallWithUsage([{ id: "call_echo_1", name: "echo", input: { text: "step 1" } }], 80_000),
+        TestLLM.textWithUsage("Normal turn done", "normal-done", 90_000),
+      ]
+      yield* TestLLM.Test.use((llm) => llm.serve(() => normalResponses.shift() ?? TestLLM.text("Done", "done")))
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Normal work" })
+      yield* sessions.wait(created.session.id)
+      expect(storageGets).toBe(0)
+
+      // Next turn suggests compaction; compact fails transiently on step.before -> proposal must stay persisted.
+      const proposalResponses = [
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_transient",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Done phase",
+                next_work: "Next phase",
+              },
+            },
+          ],
+          150_000,
+        ),
+        TestLLM.text("Continued after transient compact failure", "transient-final"),
+      ]
+      yield* TestLLM.Test.use((llm) => llm.serve(() => proposalResponses.shift() ?? TestLLM.text("Done", "done")))
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Trigger transient failure" })
+      yield* sessions.wait(created.session.id)
+
+      expect(storageGets).toBe(0)
+      expect(failCompactOnce).toBe(false)
+      expect(proposalAfterTransientFailure).toMatchObject({
+        toolCallID: "call_suggest_transient",
+        kind: "phase_complete",
+      })
     }),
   )
 })

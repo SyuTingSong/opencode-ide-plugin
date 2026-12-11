@@ -1683,6 +1683,66 @@ describe("SessionRunnerLLM", () => {
     },
   )
 
+  scenario(
+    "does not dispatch a step without experimental.step.before after a transient model resolution failure",
+    function* (s) {
+      const hooks = yield* PluginHooks.Service
+      let hookCalls = 0
+      yield* hooks.register("session", "experimental.step.before", () =>
+        Effect.sync(() => {
+          hookCalls++
+        }),
+      )
+      let resolves = 0
+      s.modelResolveHook = Effect.suspend(() => {
+        resolves++
+        if (resolves === 1) {
+          return Effect.fail(
+            new SessionRunnerModel.ModelUnavailableError({
+              providerID: Provider.ID.make("fake"),
+              modelID: Model.ID.make("fake-model"),
+            }),
+          )
+        }
+        return Effect.void
+      })
+
+      yield* s.session.prompt({ sessionID, text: "First prompt", resume: false })
+      yield* s.llm.push(TestLLM.text("Should not dispatch", "unexpected-dispatch"))
+
+      const failure = yield* s.resume.pipe(Effect.flip)
+
+      expect(failure).toMatchObject({
+        _tag: "SessionRunnerModel.ModelUnavailableError",
+        providerID: Provider.ID.make("fake"),
+        modelID: Model.ID.make("fake-model"),
+      })
+      expect(resolves).toBe(1)
+      expect(hookCalls).toBe(0)
+      expect(s.requests).toHaveLength(0)
+    },
+  )
+
+  scenario("discovers provider-scoped experimental.step.before hooks without a wildcard listener", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const seen: string[] = []
+    yield* hooks.register(
+      "session",
+      "experimental.step.before",
+      (event) =>
+        Effect.sync(() => {
+          seen.push(event.model.providerID)
+        }),
+      { providerID: "fake" },
+    )
+    yield* s.llm.push(TestLLM.text("Done", "provider-only-done"))
+
+    yield* s.runPrompt("Provider-only hook check")
+
+    expect(s.requests).toHaveLength(1)
+    expect(seen).toEqual(["fake"])
+  })
+
   scenario("executes the tool advertised before a registry reload", function* (s) {
     const registry = yield* Tool.Service
     const scope = yield* Scope.make()

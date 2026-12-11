@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Effect, Exit, FiberMap, Layer, Result } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -219,18 +219,18 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
-                  const resolved =
+                  const resolution =
                     !stepBeforeRan && (yield* hooks.has("session", "experimental.step.before"))
                       ? yield* context
                           .resolveModel(selected.session, { kind: "primary", agent: selected.agent.id })
-                          .pipe(Effect.orElseSucceed(() => undefined))
+                          .pipe(Effect.result)
                       : undefined
-                  if (resolved) {
+                  if (resolution && Result.isSuccess(resolution)) {
                     stepBeforeRan = true
                     yield* hooks.trigger("session", "experimental.step.before", {
                       sessionID,
                       agent: selected.agent.id,
-                      model: resolved.ref,
+                      model: resolution.success.ref,
                       step: pending._tag === "Promote" ? 1 : step,
                       maxSteps: selected.agent.info.steps,
                       continuing: at._tag === "Continue",
@@ -248,7 +248,8 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* loadContext(selected, resolved) }
+                  if (resolution && Result.isFailure(resolution)) return yield* Effect.fail(resolution.failure)
+                  return { _tag: "Ready" as const, context: yield* loadContext(selected, resolution?.success) }
                 }),
               )
               if (ready) return ready

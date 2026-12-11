@@ -2,25 +2,29 @@
 
 Semantic-driven context compaction plugin for OpenCode. It exposes the `suggest_compaction` tool so models can propose compacting context at clean phase or topic boundaries, while enforcing deterministic step-boundary gates via `experimental.step.before`.
 
-## Installation
+## Install
 
-Add the plugin to `opencode.json`:
+```sh
+opencode plugin add 'git+https://github.com/anomalyco/opencode.git#path:packages/plugins/suggest-compact'
+```
+
+To customize thresholds or gate options, configure the entry in `opencode.jsonc`:
 
 ```jsonc
 {
-  "plugin": [
-    [
-      "https://github.com/anomalyco/opencode::packages/plugins/suggest-compact",
-      {
+  "plugins": [
+    {
+      "package": "git+https://github.com/anomalyco/opencode.git#path:packages/plugins/suggest-compact",
+      "options": {
         "subagent": { "minTokens": 140000, "minRatio": 0.25, "cooldownSteps": 8 },
         "primary": { "minTokens": 200000, "minRatio": 0.30, "cooldownSteps": 6 },
         "topicSwitch": { "minTokens": 60000, "minRatio": 0.10, "cooldownSteps": 3 },
         "rejectBackoffSteps": 3,
         "minRemainingSteps": 2,
-        "requireExclusiveStep": true
-      }
-    ]
-  ]
+        "requireExclusiveStep": true,
+      },
+    },
+  ],
 }
 ```
 
