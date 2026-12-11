@@ -553,7 +553,7 @@ const layer = Layer.unwrap(
         Config.node,
         Snapshot.node,
         SessionCompaction.node,
-        LayerNodePlatform.llmClient,
+        LayerNodePlatform.aiClient,
         SessionRunnerLLM.node,
         SessionExecution.node,
         Session.node,
