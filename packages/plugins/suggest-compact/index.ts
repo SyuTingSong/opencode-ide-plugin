@@ -1,7 +1,8 @@
-import { Plugin } from "@opencode/plugin"
-import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session"
-import { Option, Schema } from "effect"
+import { Plugin } from "@opencode/plugin/effect"
+import type { SessionCompaction, SessionContext } from "@opencode/plugin/effect/session"
+import { Cause, Clock, Effect, Option, Schema, Stream } from "effect"
 
+export const PLUGIN_ID = "opencode.suggest-compact"
 export const TOOL_NAME = "suggest_compaction"
 
 export interface ThresholdProfile {
@@ -118,6 +119,24 @@ interface SessionState {
   lastRejected?: RejectionRecord
 }
 
+interface InFlightCompaction {
+  readonly proposal: Proposal
+  readonly profile: GateProfileName
+  readonly isSubagent: boolean
+  readonly tokensBefore: number
+  readonly threshold: number
+  readonly window: number | undefined
+}
+
+interface PendingPostCompaction {
+  readonly assistantMessageID: string
+  readonly toolCallID: string
+  readonly kind: CompactionKind
+  readonly profile: GateProfileName
+  readonly isSubagent: boolean
+  readonly tokensBefore: number
+}
+
 export interface GateModelRef {
   readonly providerID: string
   readonly id: string
@@ -173,6 +192,10 @@ export interface GateInput {
   readonly options: ResolvedOptions
 }
 
+export type GateProfileName = "subagent" | "primary" | "topic_switch"
+
+export type StaleProposalDetail = "not_in_epoch" | "assistant_error" | "superseded"
+
 export type GateRejectReason =
   | "stale_proposal"
   | "tool_failed"
@@ -181,23 +204,43 @@ export type GateRejectReason =
   | "remaining_steps"
   | "cooldown"
   | "backoff"
+  | "no_matching_measurement"
   | "below_token_threshold"
+
+export interface GateRejectDetails {
+  readonly detail?: StaleProposalDetail
+  readonly failedTools?: ReadonlyArray<string>
+  readonly concurrentTools?: ReadonlyArray<string>
+  readonly step?: number
+  readonly maxSteps?: number
+  readonly minRemainingSteps?: number
+  readonly lastRejectedStep?: number
+  readonly rejectBackoffSteps?: number
+  readonly currentTokens?: number
+  readonly threshold?: number
+  readonly window?: number
+}
 
 export type GateDecision =
   | {
       readonly allow: true
+      readonly profile: GateProfileName
       readonly completedSteps: number
+      readonly cooldownSteps: number
       readonly currentTokens: number
       readonly threshold: number
+      readonly window: number | undefined
       readonly epochStartID: string | undefined
     }
-  | {
+  | ({
       readonly allow: false
       readonly reason: GateRejectReason
+      readonly profile: GateProfileName
       readonly completedSteps: number
+      readonly cooldownSteps: number
       readonly epochStartID: string | undefined
       readonly recordBackoff: boolean
-    }
+    } & GateRejectDetails)
 
 const PROPOSAL_PREFIX = "proposal:"
 const proposalKey = (sessionID: string) => `${PROPOSAL_PREFIX}${sessionID}`
@@ -270,54 +313,73 @@ function matchesMeasurement(
   return true
 }
 
+function selectProfile(input: Pick<GateInput, "proposal" | "isSubagent" | "options">) {
+  if (input.proposal.kind === "topic_switch") {
+    return { name: "topic_switch" as const, profile: input.options.topicSwitch }
+  }
+  if (input.isSubagent) {
+    return { name: "subagent" as const, profile: input.options.subagent }
+  }
+  return { name: "primary" as const, profile: input.options.primary }
+}
+
 export function evaluateGate(input: GateInput): GateDecision {
   const epochStartID = input.messages[0]?.id
   const completedSteps = input.messages.filter(
     (message) => isAssistantMessage(message) && message.error === undefined,
   ).length
+  const selected = selectProfile(input)
+  const profile = selected.profile
 
-  const reject = (reason: GateRejectReason, recordBackoff = true): GateDecision => ({
+  const reject = (
+    reason: GateRejectReason,
+    recordBackoff = true,
+    details: GateRejectDetails = {},
+  ): GateDecision => ({
     allow: false,
     reason,
+    profile: selected.name,
     completedSteps,
+    cooldownSteps: profile.cooldownSteps,
     epochStartID,
     recordBackoff,
+    ...details,
   })
 
   const assistantIndex = input.messages.findIndex(
     (message) => isAssistantMessage(message) && message.id === input.proposal.assistantMessageID,
   )
-  if (assistantIndex === -1) return reject("stale_proposal", false)
+  if (assistantIndex === -1) return reject("stale_proposal", false, { detail: "not_in_epoch" })
   const assistant = input.messages[assistantIndex]
-  if (!isAssistantMessage(assistant) || assistant.error !== undefined) return reject("stale_proposal", false)
+  if (!isAssistantMessage(assistant) || assistant.error !== undefined) {
+    return reject("stale_proposal", false, { detail: "assistant_error" })
+  }
 
   const superseded = input.messages
     .slice(assistantIndex + 1)
     .some((message) => message.type === "user" || message.type === "synthetic" || message.type === "assistant")
-  if (superseded) return reject("stale_proposal", false)
+  if (superseded) return reject("stale_proposal", false, { detail: "superseded" })
 
   const tools = assistant.content.filter(isToolPart)
-  if (tools.some((tool) => tool.state.status !== "completed")) return reject("tool_failed")
+  const failedTools = tools.filter((tool) => tool.state.status !== "completed").map((tool) => tool.name)
+  if (failedTools.length > 0) return reject("tool_failed", true, { failedTools })
 
-  if (
-    input.options.requireExclusiveStep &&
-    tools.some((tool) => tool.name !== TOOL_NAME || tool.id !== input.proposal.toolCallID)
-  ) {
-    return reject("concurrent_tool")
+  if (input.options.requireExclusiveStep) {
+    const concurrentTools = tools
+      .filter((tool) => tool.name !== TOOL_NAME || tool.id !== input.proposal.toolCallID)
+      .map((tool) => tool.name)
+    if (concurrentTools.length > 0) return reject("concurrent_tool", true, { concurrentTools })
   }
 
   if (input.messages.at(-1)?.type === "compaction") return reject("already_compacted", false)
 
   if (input.maxSteps !== undefined && input.maxSteps - input.step < input.options.minRemainingSteps) {
-    return reject("remaining_steps")
+    return reject("remaining_steps", true, {
+      step: input.step,
+      maxSteps: input.maxSteps,
+      minRemainingSteps: input.options.minRemainingSteps,
+    })
   }
-
-  const profile =
-    input.proposal.kind === "topic_switch"
-      ? input.options.topicSwitch
-      : input.isSubagent
-        ? input.options.subagent
-        : input.options.primary
 
   if (completedSteps < profile.cooldownSteps) return reject("cooldown")
 
@@ -326,7 +388,10 @@ export function evaluateGate(input: GateInput): GateDecision {
     input.lastRejected.epochStartID === epochStartID &&
     completedSteps - input.lastRejected.step < input.options.rejectBackoffSteps
   ) {
-    return reject("backoff", false)
+    return reject("backoff", false, {
+      lastRejectedStep: input.lastRejected.step,
+      rejectBackoffSteps: input.options.rejectBackoffSteps,
+    })
   }
 
   const latest = input.messages.findLast(
@@ -336,23 +401,41 @@ export function evaluateGate(input: GateInput): GateDecision {
       message.tokens !== undefined &&
       totalTokens(message.tokens) > 0,
   )
-  const currentTokens =
-    latest && isAssistantMessage(latest) && latest.tokens && matchesMeasurement(latest, input.model, input.agent)
-      ? totalTokens(latest.tokens)
-      : 0
   const window = input.modelLimit ? inputWindow(input.modelLimit) : undefined
   const threshold =
     window !== undefined && window > 0
       ? Math.min(profile.minTokens, Math.floor(window * profile.minRatio))
       : profile.minTokens
 
-  if (currentTokens < threshold) return reject("below_token_threshold")
+  if (
+    !latest ||
+    !isAssistantMessage(latest) ||
+    !latest.tokens ||
+    !matchesMeasurement(latest, input.model, input.agent)
+  ) {
+    return reject("no_matching_measurement", true, {
+      threshold,
+      ...(window !== undefined ? { window } : {}),
+    })
+  }
+
+  const currentTokens = totalTokens(latest.tokens)
+  if (currentTokens < threshold) {
+    return reject("below_token_threshold", true, {
+      currentTokens,
+      threshold,
+      ...(window !== undefined ? { window } : {}),
+    })
+  }
 
   return {
     allow: true,
+    profile: selected.name,
     completedSteps,
+    cooldownSteps: profile.cooldownSteps,
     currentTokens,
     threshold,
+    window,
     epochStartID,
   }
 }
@@ -396,13 +479,59 @@ function appendFocusMessage(event: SessionCompaction, proposal: Proposal) {
   })
 }
 
+function formatModelRef(model: GateModelRef) {
+  const base = `${model.providerID}/${model.id}`
+  return model.variant ? `${base}:${model.variant}` : base
+}
+
+function rejectLogFields(decision: Extract<GateDecision, { readonly allow: false }>) {
+  return {
+    reason: decision.reason,
+    ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+    profile: decision.profile,
+    recordBackoff: decision.recordBackoff,
+    completedSteps: decision.completedSteps,
+    cooldownSteps: decision.cooldownSteps,
+    ...(decision.currentTokens !== undefined ? { currentTokens: decision.currentTokens } : {}),
+    ...(decision.threshold !== undefined ? { threshold: decision.threshold } : {}),
+    ...(decision.window !== undefined ? { window: decision.window } : {}),
+    ...(decision.step !== undefined ? { step: decision.step } : {}),
+    ...(decision.maxSteps !== undefined ? { maxSteps: decision.maxSteps } : {}),
+    ...(decision.minRemainingSteps !== undefined ? { minRemainingSteps: decision.minRemainingSteps } : {}),
+    ...(decision.lastRejectedStep !== undefined ? { lastRejectedStep: decision.lastRejectedStep } : {}),
+    ...(decision.rejectBackoffSteps !== undefined ? { rejectBackoffSteps: decision.rejectBackoffSteps } : {}),
+    ...(decision.failedTools !== undefined ? { failedTools: decision.failedTools.join(",") } : {}),
+    ...(decision.concurrentTools !== undefined ? { concurrentTools: decision.concurrentTools.join(",") } : {}),
+  }
+}
+
+function catchLogged<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  phase: string,
+  extra: Record<string, unknown>,
+  fallback: A,
+): Effect.Effect<A, never, R> {
+  return effect.pipe(
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.interrupt
+        : Effect.logWarning("suggest_compact.error", { plugin: PLUGIN_ID, phase, ...extra, cause }).pipe(
+            Effect.as(fallback),
+          ),
+    ),
+  )
+}
+
 export default Plugin.define({
-  id: "opencode.suggest-compact",
-  async setup(ctx) {
+  id: PLUGIN_ID,
+  effect: Effect.fn("SuggestCompact.setup")(function* (ctx) {
     const config = parseOptions(ctx.options)
     const sessions = new Map<string, SessionState>()
     const pendingProposals = new Map<string, Proposal>()
     const activeCompactionFocus = new Map<string, Proposal>()
+    const inFlightCompaction = new Map<string, InFlightCompaction>()
+    const pendingPostCompaction = new Map<string, PendingPostCompaction>()
+    const untriggeredLogged = new WeakSet<Proposal>()
 
     const getState = (sessionID: string) => {
       const existing = sessions.get(sessionID)
@@ -412,12 +541,15 @@ export default Plugin.define({
       return created
     }
 
-    const hydrateProposals = async () => {
+    const hydrateProposals = Effect.fn("SuggestCompact.hydrateProposals")(function* () {
       let after: string | undefined
       while (true) {
-        const page = await ctx.storage
-          .scan({ prefix: PROPOSAL_PREFIX, ...(after ? { after } : {}) })
-          .catch(() => undefined)
+        const page = yield* catchLogged(
+          ctx.storage.scan({ prefix: PROPOSAL_PREFIX, ...(after ? { after } : {}) }),
+          "hydrate",
+          {},
+          undefined,
+        )
         if (!page) return false
         page.entries.forEach((entry) => {
           if (!entry.key.startsWith(PROPOSAL_PREFIX)) return
@@ -429,23 +561,23 @@ export default Plugin.define({
         if (!page.next) return true
         after = page.next
       }
-    }
+    })
 
-    const clearProposal = async (sessionID: string, proposal: Proposal) => {
+    const clearProposal = (sessionID: string, proposal: Proposal) => {
       if (pendingProposals.get(sessionID) === proposal) {
         pendingProposals.delete(sessionID)
       }
-      await ctx.storage.remove(proposalKey(sessionID)).catch(() => undefined)
+      return catchLogged(ctx.storage.remove(proposalKey(sessionID)), "storage_remove", { sessionID }, undefined)
     }
 
-    let hydrated = await hydrateProposals()
+    let hydrated = yield* hydrateProposals()
 
     const minPossibleCooldown = (kind: CompactionKind) =>
       kind === "topic_switch"
         ? config.topicSwitch.cooldownSteps
         : Math.min(config.primary.cooldownSteps, config.subagent.cooldownSteps)
 
-    await ctx.tool.transform((editor) => {
+    yield* ctx.tool.transform((editor) => {
       editor.add({
         name: TOOL_NAME,
         options: { codemode: false },
@@ -453,155 +585,357 @@ export default Plugin.define({
           "Suggest compacting conversation context at a clean semantic boundary (after finishing and verifying a logical phase, or on a topic switch). Never call when finishing the task or in parallel with other tools.",
         input: SuggestCompactionInput,
         output: SuggestCompactionOutput,
-        execute: async (input, context) => {
-          const state = sessions.get(context.sessionID)
-          if (state?.stepsSinceCompaction !== undefined) {
-            const projectedSteps = state.stepsSinceCompaction + 1
-            if (projectedSteps < minPossibleCooldown(input.kind)) {
-              return {
-                output: { recorded: false, reason: "cooldown" },
-                content:
-                  "Compaction suggestion skipped (too few steps since the last compaction). Continue directly with next_work.",
+        execute: (input, context) =>
+          Effect.gen(function* () {
+            const state = sessions.get(context.sessionID)
+            if (state?.stepsSinceCompaction !== undefined) {
+              const projectedSteps = state.stepsSinceCompaction + 1
+              const requiredCooldown = minPossibleCooldown(input.kind)
+              if (projectedSteps < requiredCooldown) {
+                yield* Effect.logInfo("suggest_compact.precheck_skipped", {
+                  plugin: PLUGIN_ID,
+                  sessionID: context.sessionID,
+                  assistantMessageID: context.messageID,
+                  toolCallID: context.id,
+                  kind: input.kind,
+                  reason: "cooldown",
+                  projectedSteps,
+                  requiredSteps: requiredCooldown,
+                })
+                return {
+                  output: { recorded: false, reason: "cooldown" },
+                  content:
+                    "Compaction suggestion skipped (too few steps since the last compaction). Continue directly with next_work.",
+                }
+              }
+              if (
+                state.lastRejected !== undefined &&
+                projectedSteps - state.lastRejected.step < config.rejectBackoffSteps
+              ) {
+                yield* Effect.logInfo("suggest_compact.precheck_skipped", {
+                  plugin: PLUGIN_ID,
+                  sessionID: context.sessionID,
+                  assistantMessageID: context.messageID,
+                  toolCallID: context.id,
+                  kind: input.kind,
+                  reason: "backoff",
+                  projectedSteps,
+                  lastRejectedStep: state.lastRejected.step,
+                  rejectBackoffSteps: config.rejectBackoffSteps,
+                })
+                return {
+                  output: { recorded: false, reason: "backoff" },
+                  content:
+                    "Compaction suggestion skipped (a recent suggestion was declined). Continue directly with next_work.",
+                }
               }
             }
-            if (
-              state.lastRejected !== undefined &&
-              projectedSteps - state.lastRejected.step < config.rejectBackoffSteps
-            ) {
-              return {
-                output: { recorded: false, reason: "backoff" },
-                content:
-                  "Compaction suggestion skipped (a recent suggestion was declined). Continue directly with next_work.",
-              }
+
+            const preserve = input.preserve?.slice(0, MAX_PRESERVE_ITEMS)
+            const recordedAt = yield* Clock.currentTimeMillis
+            const proposal: Proposal = {
+              assistantMessageID: context.messageID,
+              toolCallID: context.id,
+              kind: input.kind,
+              completed: input.completed,
+              next_work: input.next_work,
+              ...(preserve && preserve.length > 0 ? { preserve } : {}),
+              recordedAt,
             }
-          }
+            pendingProposals.set(context.sessionID, proposal)
+            yield* catchLogged(
+              ctx.storage.set(proposalKey(context.sessionID), proposal),
+              "storage_set",
+              { sessionID: context.sessionID, toolCallID: context.id },
+              undefined,
+            )
+            yield* Effect.logInfo("suggest_compact.proposed", {
+              plugin: PLUGIN_ID,
+              sessionID: context.sessionID,
+              assistantMessageID: context.messageID,
+              toolCallID: context.id,
+              kind: input.kind,
+              preserveCount: preserve?.length ?? 0,
+            })
 
-          const preserve = input.preserve?.slice(0, MAX_PRESERVE_ITEMS)
-          const proposal: Proposal = {
-            assistantMessageID: context.messageID,
-            toolCallID: context.id,
-            kind: input.kind,
-            completed: input.completed,
-            next_work: input.next_work,
-            ...(preserve && preserve.length > 0 ? { preserve } : {}),
-            recordedAt: Date.now(),
-          }
-          pendingProposals.set(context.sessionID, proposal)
-          await ctx.storage.set(proposalKey(context.sessionID), proposal).catch(() => undefined)
-
-          return {
-            output: { recorded: true },
-            content:
-              "Compaction suggestion recorded. It will be evaluated at the next safe step boundary once all current tools succeed.",
-          }
-        },
+            return {
+              output: { recorded: true },
+              content:
+                "Compaction suggestion recorded. It will be evaluated at the next safe step boundary once all current tools succeed.",
+            }
+          }),
       })
     })
 
     // Keep system[0] identical between regular steps and compaction requests so prompt caches hit.
-    await ctx.session.hook("context", (event) => {
-      appendGuidance(event)
-    })
+    yield* ctx.session.hook("context", (event) =>
+      Effect.sync(() => {
+        appendGuidance(event)
+      }),
+    )
 
-    await ctx.session.hook("compaction", (event) => {
-      appendGuidance(event)
-      const focus = activeCompactionFocus.get(event.sessionID)
-      if (!focus) return
-      activeCompactionFocus.delete(event.sessionID)
-      appendFocusMessage(event, focus)
-    })
-
-    await ctx.session.hook("experimental.step.before", async (event) => {
-      if (!hydrated) hydrated = await hydrateProposals()
-      const stored = pendingProposals.get(event.sessionID)
-      if (!stored) return
-
-      const fetched = await Promise.all([
-        ctx.session.context({ sessionID: event.sessionID }),
-        ctx.session.get({ sessionID: event.sessionID }),
-        ctx.model.list(),
-      ]).catch(() => undefined)
-      if (!fetched) return
-
-      const [messages, session, models] = fetched
-      const model = models.data.find(
-        (item) => item.providerID === event.model.providerID && item.id === event.model.id,
-      )
-      const existingState = sessions.get(event.sessionID)
-      const decision = evaluateGate({
-        proposal: stored,
-        messages,
-        isSubagent: session.parentID !== undefined,
-        agent: event.agent,
-        model: event.model,
-        modelLimit: model?.limit,
-        step: event.step,
-        maxSteps: event.maxSteps,
-        lastRejected: existingState?.lastRejected,
-        options: config,
-      })
-
-      if (!decision.allow) {
-        if (decision.reason !== "stale_proposal" || existingState !== undefined) {
-          const state = existingState ?? getState(event.sessionID)
-          state.stepsSinceCompaction = decision.completedSteps
-          if (decision.recordBackoff) {
-            state.lastRejected = { step: decision.completedSteps, epochStartID: decision.epochStartID }
-          }
-        }
-        await clearProposal(event.sessionID, stored)
-        return
-      }
-
-      const state = existingState ?? getState(event.sessionID)
-      state.stepsSinceCompaction = decision.completedSteps
-      activeCompactionFocus.set(event.sessionID, stored)
-      const admitted = await ctx.session
-        .compact({ sessionID: event.sessionID, delivery: "steer" })
-        .then(
-          () => true,
-          () => false,
-        )
-      if (!admitted) {
+    yield* ctx.session.hook("compaction", (event) =>
+      Effect.sync(() => {
+        appendGuidance(event)
+        const focus = activeCompactionFocus.get(event.sessionID)
+        if (!focus) return
         activeCompactionFocus.delete(event.sessionID)
-        return
-      }
-      await clearProposal(event.sessionID, stored)
-    })
+        appendFocusMessage(event, focus)
+      }),
+    )
 
-    const controller = new AbortController()
-    const stream = ctx.event.subscribe({
-      types: ["session.step.ended", "session.compaction.ended", "session.deleted"],
-      signal: controller.signal,
-    })
+    yield* ctx.session.hook("experimental.step.before", (event) =>
+      Effect.gen(function* () {
+        if (!hydrated) hydrated = yield* hydrateProposals()
+        const stored = pendingProposals.get(event.sessionID)
+        if (!stored) return
 
-    void (async () => {
-      for await (const event of stream) {
-        if (event.type === "session.step.ended") {
-          const state = sessions.get(event.data.sessionID)
-          if (state?.stepsSinceCompaction !== undefined) {
-            state.stepsSinceCompaction++
+        const fetched = yield* catchLogged(
+          Effect.all([
+            ctx.session.context({ sessionID: event.sessionID }),
+            ctx.session.get({ sessionID: event.sessionID }),
+            ctx.model.list(),
+          ]),
+          "gate_fetch",
+          { sessionID: event.sessionID, toolCallID: stored.toolCallID },
+          undefined,
+        )
+        if (!fetched) return
+
+        const [messages, session, models] = fetched
+        const model = models.data.find(
+          (item) => item.providerID === event.model.providerID && item.id === event.model.id,
+        )
+        const isSubagent = session.parentID !== undefined
+        const existingState = sessions.get(event.sessionID)
+        const decision = evaluateGate({
+          proposal: stored,
+          messages,
+          isSubagent,
+          agent: event.agent,
+          model: event.model,
+          modelLimit: model?.limit,
+          step: event.step,
+          maxSteps: event.maxSteps,
+          lastRejected: existingState?.lastRejected,
+          options: config,
+        })
+
+        const baseLog = {
+          plugin: PLUGIN_ID,
+          sessionID: event.sessionID,
+          assistantMessageID: stored.assistantMessageID,
+          toolCallID: stored.toolCallID,
+          kind: stored.kind,
+          isSubagent,
+          agent: event.agent,
+          model: formatModelRef(event.model),
+        }
+
+        if (!decision.allow) {
+          if (decision.reason !== "stale_proposal" || existingState !== undefined) {
+            const state = existingState ?? getState(event.sessionID)
+            state.stepsSinceCompaction = decision.completedSteps
+            if (decision.recordBackoff) {
+              state.lastRejected = { step: decision.completedSteps, epochStartID: decision.epochStartID }
+            }
           }
-          continue
+          yield* Effect.logInfo("suggest_compact.gate_rejected", {
+            ...baseLog,
+            ...rejectLogFields(decision),
+          })
+          yield* clearProposal(event.sessionID, stored)
+          return
         }
-        if (event.type === "session.compaction.ended") {
-          const hadFocus = activeCompactionFocus.delete(event.data.sessionID)
-          if (hadFocus || sessions.has(event.data.sessionID)) {
-            sessions.set(event.data.sessionID, { stepsSinceCompaction: 0 })
-          }
-          continue
-        }
-        if (event.type === "session.deleted") {
-          sessions.delete(event.data.sessionID)
-          pendingProposals.delete(event.data.sessionID)
-          activeCompactionFocus.delete(event.data.sessionID)
-          await ctx.storage.remove(proposalKey(event.data.sessionID)).catch(() => undefined)
-        }
-      }
-    })().catch(() => undefined)
 
-    return () => {
-      controller.abort()
-    }
-  },
+        const state = existingState ?? getState(event.sessionID)
+        state.stepsSinceCompaction = decision.completedSteps
+        activeCompactionFocus.set(event.sessionID, stored)
+        inFlightCompaction.set(event.sessionID, {
+          proposal: stored,
+          profile: decision.profile,
+          isSubagent,
+          tokensBefore: decision.currentTokens,
+          threshold: decision.threshold,
+          window: decision.window,
+        })
+        const admitted = yield* catchLogged(
+          ctx.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.as(true)),
+          "compact_admit",
+          { sessionID: event.sessionID, toolCallID: stored.toolCallID },
+          false,
+        )
+        if (!admitted) {
+          activeCompactionFocus.delete(event.sessionID)
+          inFlightCompaction.delete(event.sessionID)
+          return
+        }
+        yield* Effect.logInfo("suggest_compact.gate_allowed", {
+          ...baseLog,
+          profile: decision.profile,
+          completedSteps: decision.completedSteps,
+          cooldownSteps: decision.cooldownSteps,
+          currentTokens: decision.currentTokens,
+          threshold: decision.threshold,
+          ...(decision.window !== undefined ? { window: decision.window } : {}),
+          step: event.step,
+          ...(event.maxSteps !== undefined ? { maxSteps: event.maxSteps } : {}),
+        })
+        yield* clearProposal(event.sessionID, stored)
+      }),
+    )
+
+    yield* ctx.event
+      .subscribe({
+        types: [
+          "session.step.ended",
+          "session.compaction.ended",
+          "session.compaction.failed",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted",
+          "session.deleted",
+        ],
+      })
+      .pipe(
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            const sessionID = event.data.sessionID
+            if (event.type === "session.step.ended") {
+              const state = sessions.get(sessionID)
+              if (state?.stepsSinceCompaction !== undefined) {
+                state.stepsSinceCompaction++
+              }
+              const post = pendingPostCompaction.get(sessionID)
+              if (!post) return
+              pendingPostCompaction.delete(sessionID)
+              const tokensAfter = totalTokens(event.data.tokens)
+              const hasMeasurement = tokensAfter > 0 && post.tokensBefore > 0
+              yield* Effect.logInfo("suggest_compact.compaction_post_step", {
+                plugin: PLUGIN_ID,
+                sessionID,
+                assistantMessageID: event.data.assistantMessageID,
+                sourceAssistantMessageID: post.assistantMessageID,
+                toolCallID: post.toolCallID,
+                kind: post.kind,
+                profile: post.profile,
+                isSubagent: post.isSubagent,
+                tokensBefore: post.tokensBefore,
+                tokensAfter,
+                ...(hasMeasurement
+                  ? {
+                      tokensSaved: post.tokensBefore - tokensAfter,
+                      compressionRatio: Number((tokensAfter / post.tokensBefore).toFixed(4)),
+                    }
+                  : {}),
+              })
+              return
+            }
+
+            if (event.type === "session.compaction.ended") {
+              const hadFocus = activeCompactionFocus.delete(sessionID)
+              const inFlight = event.data.reason === "manual" ? inFlightCompaction.get(sessionID) : undefined
+              if (inFlight) {
+                inFlightCompaction.delete(sessionID)
+                const compactionTokens = event.data.tokens ? totalTokens(event.data.tokens) : undefined
+                yield* Effect.logInfo("suggest_compact.compaction_ended", {
+                  plugin: PLUGIN_ID,
+                  sessionID,
+                  assistantMessageID: inFlight.proposal.assistantMessageID,
+                  toolCallID: inFlight.proposal.toolCallID,
+                  kind: inFlight.proposal.kind,
+                  profile: inFlight.profile,
+                  isSubagent: inFlight.isSubagent,
+                  tokensBefore: inFlight.tokensBefore,
+                  summaryChars: event.data.text.length,
+                  ...(compactionTokens !== undefined ? { compactionTokens } : {}),
+                  ...(event.data.cost !== undefined ? { compactionCost: event.data.cost } : {}),
+                })
+                pendingPostCompaction.set(sessionID, {
+                  assistantMessageID: inFlight.proposal.assistantMessageID,
+                  toolCallID: inFlight.proposal.toolCallID,
+                  kind: inFlight.proposal.kind,
+                  profile: inFlight.profile,
+                  isSubagent: inFlight.isSubagent,
+                  tokensBefore: inFlight.tokensBefore,
+                })
+              }
+              if (!inFlight) {
+                pendingPostCompaction.delete(sessionID)
+              }
+              if (inFlight || hadFocus || sessions.has(sessionID)) {
+                sessions.set(sessionID, { stepsSinceCompaction: 0 })
+              }
+              return
+            }
+
+            if (event.type === "session.compaction.failed") {
+              if (event.data.reason !== "manual") return
+              const inFlight = inFlightCompaction.get(sessionID)
+              if (!inFlight) return
+              inFlightCompaction.delete(sessionID)
+              activeCompactionFocus.delete(sessionID)
+              yield* Effect.logWarning("suggest_compact.compaction_failed", {
+                plugin: PLUGIN_ID,
+                sessionID,
+                assistantMessageID: inFlight.proposal.assistantMessageID,
+                toolCallID: inFlight.proposal.toolCallID,
+                kind: inFlight.proposal.kind,
+                profile: inFlight.profile,
+                isSubagent: inFlight.isSubagent,
+                tokensBefore: inFlight.tokensBefore,
+                errorType: event.data.error.type,
+                errorMessage: event.data.error.message,
+              })
+              return
+            }
+
+            if (
+              event.type === "session.execution.succeeded" ||
+              event.type === "session.execution.failed" ||
+              event.type === "session.execution.interrupted"
+            ) {
+              const pending = pendingProposals.get(sessionID)
+              if (!pending || untriggeredLogged.has(pending)) return
+              untriggeredLogged.add(pending)
+              const outcome =
+                event.type === "session.execution.succeeded"
+                  ? "succeeded"
+                  : event.type === "session.execution.failed"
+                    ? "failed"
+                    : "interrupted"
+              yield* Effect.logInfo("suggest_compact.proposal_untriggered", {
+                plugin: PLUGIN_ID,
+                sessionID,
+                assistantMessageID: pending.assistantMessageID,
+                toolCallID: pending.toolCallID,
+                kind: pending.kind,
+                outcome,
+              })
+              return
+            }
+
+            if (event.type === "session.deleted") {
+              sessions.delete(sessionID)
+              pendingProposals.delete(sessionID)
+              activeCompactionFocus.delete(sessionID)
+              inFlightCompaction.delete(sessionID)
+              pendingPostCompaction.delete(sessionID)
+              yield* catchLogged(
+                ctx.storage.remove(proposalKey(sessionID)),
+                "storage_remove",
+                { sessionID },
+                undefined,
+              )
+            }
+          }),
+        ),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("suggest_compact.error", { plugin: PLUGIN_ID, phase: "event_stream", cause }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+  }),
 })

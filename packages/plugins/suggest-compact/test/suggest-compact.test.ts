@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer, Schedule, Schema } from "effect"
+import { Effect, Layer, Logger, Schedule, Schema } from "effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { AIError, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -20,7 +20,6 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Tool } from "@opencode/core/tool"
-import { fromPromise } from "@opencode/plugin/promise/adapter"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { languageModel } from "../../../ai/test/lib/model"
@@ -31,6 +30,7 @@ import { testEffect } from "../../../core/test/lib/effect"
 import SuggestCompact, {
   DEFAULTS,
   GUIDANCE,
+  PLUGIN_ID,
   TOOL_NAME,
   buildFocusPrompt,
   evaluateGate,
@@ -145,7 +145,15 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "below_token_threshold", recordBackoff: true })
+    ).toMatchObject({
+      allow: false,
+      reason: "below_token_threshold",
+      profile: "subagent",
+      currentTokens: 139_999,
+      threshold: 140_000,
+      window: 1_000_000,
+      recordBackoff: true,
+    })
 
     expect(
       evaluateGate({
@@ -156,7 +164,14 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: true, threshold: 140_000 })
+    ).toMatchObject({
+      allow: true,
+      profile: "subagent",
+      cooldownSteps: 8,
+      currentTokens: 140_000,
+      threshold: 140_000,
+      window: 1_000_000,
+    })
 
     // Primary on 1M window caps at 200k.
     expect(
@@ -247,7 +262,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "cooldown", completedSteps: 7 })
+    ).toMatchObject({ allow: false, reason: "cooldown", profile: "subagent", completedSteps: 7, cooldownSteps: 8 })
 
     // Reject backoff: rejected at step 8 in same epoch -> step 10 rejected without renewing backoff; step 11 allowed.
     expect(
@@ -260,7 +275,13 @@ describe("suggest-compact unit gating", () => {
         lastRejected: { step: 8, epochStartID: "msg_user_0" },
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "backoff", recordBackoff: false })
+    ).toMatchObject({
+      allow: false,
+      reason: "backoff",
+      recordBackoff: false,
+      lastRejectedStep: 8,
+      rejectBackoffSteps: 3,
+    })
 
     expect(
       evaluateGate({
@@ -298,7 +319,13 @@ describe("suggest-compact unit gating", () => {
         maxSteps: 10,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "remaining_steps" })
+    ).toMatchObject({
+      allow: false,
+      reason: "remaining_steps",
+      step: 9,
+      maxSteps: 10,
+      minRemainingSteps: 2,
+    })
 
     expect(
       evaluateGate({
@@ -334,7 +361,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+    ).toMatchObject({ allow: false, reason: "stale_proposal", detail: "not_in_epoch", recordBackoff: false })
 
     // Stale proposal when its own assistant errored.
     const erroredProposalHistory = [
@@ -354,7 +381,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+    ).toMatchObject({ allow: false, reason: "stale_proposal", detail: "assistant_error", recordBackoff: false })
 
     // Stale proposal when superseded by newer user, synthetic, or assistant messages.
     for (const trailing of [
@@ -371,7 +398,7 @@ describe("suggest-compact unit gating", () => {
           step: 9,
           options: DEFAULTS,
         }),
-      ).toMatchObject({ allow: false, reason: "stale_proposal", recordBackoff: false })
+      ).toMatchObject({ allow: false, reason: "stale_proposal", detail: "superseded", recordBackoff: false })
     }
 
     // Trailing idle marker keeps restart-recovery proposals valid.
@@ -416,7 +443,13 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+    ).toMatchObject({
+      allow: false,
+      reason: "no_matching_measurement",
+      threshold: 140_000,
+      window: 1_000_000,
+      recordBackoff: true,
+    })
 
     expect(
       evaluateGate({
@@ -429,7 +462,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+    ).toMatchObject({ allow: false, reason: "no_matching_measurement" })
 
     expect(
       evaluateGate({
@@ -442,7 +475,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+    ).toMatchObject({ allow: false, reason: "no_matching_measurement" })
 
     expect(
       evaluateGate({
@@ -455,7 +488,23 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "below_token_threshold" })
+    ).toMatchObject({ allow: false, reason: "no_matching_measurement" })
+
+    // No assistant message with tokens > 0 also reports no_matching_measurement.
+    expect(
+      evaluateGate({
+        proposal,
+        messages: makeHistory(8, tokens(0), undefined, { agent: "build", model }).map((message) =>
+          message.type === "assistant" ? { ...message, tokens: tokens(0) } : message,
+        ),
+        isSubagent: true,
+        agent: "build",
+        model,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: false, reason: "no_matching_measurement" })
   })
 
   test("rejects concurrent tool failures and enforces requireExclusiveStep", () => {
@@ -474,7 +523,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: { ...DEFAULTS, requireExclusiveStep: false },
       }),
-    ).toMatchObject({ allow: false, reason: "tool_failed" })
+    ).toMatchObject({ allow: false, reason: "tool_failed", failedTools: ["shell"] })
 
     // Parallel tool succeeded but requireExclusiveStep is true.
     expect(
@@ -489,7 +538,7 @@ describe("suggest-compact unit gating", () => {
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "concurrent_tool" })
+    ).toMatchObject({ allow: false, reason: "concurrent_tool", concurrentTools: ["shell"] })
 
     // Allowed when requireExclusiveStep is false and all tools completed.
     expect(
@@ -522,6 +571,41 @@ describe("suggest-compact unit gating", () => {
   })
 })
 
+interface CapturedLog {
+  readonly level: string
+  readonly event: string
+  readonly fields: Record<string, unknown>
+}
+
+const capturedLogs: CapturedLog[] = []
+
+const captureLogger = Logger.make((entry) => {
+  const parts = Array.isArray(entry.message) ? entry.message : [entry.message]
+  const event = typeof parts[0] === "string" ? parts[0] : undefined
+  const fields =
+    parts.length > 1 && typeof parts[1] === "object" && parts[1] !== null && !Array.isArray(parts[1])
+      ? (parts[1] as Record<string, unknown>)
+      : undefined
+  if (!event || !fields || fields.plugin !== PLUGIN_ID) return
+  capturedLogs.push({ level: entry.logLevel, event, fields })
+})
+
+const sessionLogs = (sessionID: string) => capturedLogs.filter((entry) => entry.fields.sessionID === sessionID)
+
+const waitForLog = (
+  sessionID: string,
+  event: string,
+  predicate: (entry: CapturedLog) => boolean = () => true,
+) =>
+  Effect.sync(() => sessionLogs(sessionID).find((entry) => entry.event === event && predicate(entry))).pipe(
+    Effect.repeat({
+      until: (found) => found !== undefined,
+      schedule: Schedule.spaced("10 millis"),
+    }),
+    Effect.timeout("5 seconds"),
+    Effect.orDie,
+  )
+
 const modelRef = Model.Ref.make({ id: Model.ID.make("compact-model"), providerID: Provider.ID.make("test") })
 
 const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Done", "fallback") })
@@ -553,7 +637,7 @@ const it = testEffect(
             ),
         }),
       ),
-    ]),
+    ]).pipe(Layer.provideMerge(Logger.layer([captureLogger], { mergeWithExisting: false }))),
   ),
 )
 
@@ -626,19 +710,18 @@ const registerHelperTools = (location: Location.Ref) =>
     }).pipe(Effect.provide(Layer.succeedContext(loc)))
   })
 
-type AdaptedContext = Parameters<ReturnType<typeof fromPromise>["effect"]>[0]
+type PluginContext = Parameters<typeof SuggestCompact.effect>[0]
 
 const mountPlugin = (
   location: Location.Ref,
   options: Record<string, unknown> = {},
-  wrapContext?: (ctx: AdaptedContext) => AdaptedContext,
+  wrapContext?: (ctx: PluginContext) => PluginContext,
 ) =>
   Effect.gen(function* () {
     const sdk = yield* SdkPlugins.Service
-    const adapted = fromPromise(SuggestCompact)
     yield* sdk.register({
-      id: adapted.id,
-      effect: (ctx) => adapted.effect(wrapContext ? wrapContext({ ...ctx, options }) : { ...ctx, options }),
+      id: SuggestCompact.id,
+      effect: (ctx) => SuggestCompact.effect(wrapContext ? wrapContext({ ...ctx, options }) : { ...ctx, options }),
     })
     const locations = yield* LocationServiceMap.Service
     const loc = yield* locations.contextEffect(location)
@@ -704,7 +787,7 @@ describe("suggest-compact runtime integration", () => {
           120_000,
         ),
         TestLLM.text("## Objective\n- Phase 1 done, now verify phase 2", "summary-1"),
-        TestLLM.text("Phase 2 complete", "final-answer"),
+        TestLLM.textWithUsage("Phase 2 complete", "final-answer", 20_000),
       ]
       yield* TestLLM.Test.use((llm) =>
         llm.serve((request) => {
@@ -739,6 +822,36 @@ describe("suggest-compact runtime integration", () => {
         { type: "assistant", content: [{ type: "text", text: "Phase 2 complete" }] },
         { type: "idle", outcome: "succeeded" },
       ])
+
+      const postStepLog = yield* waitForLog(created.session.id, "suggest_compact.compaction_post_step")
+      const logs = sessionLogs(created.session.id)
+      expect(logs.find((item) => item.event === "suggest_compact.proposed")?.fields).toMatchObject({
+        toolCallID: "call_suggest",
+        kind: "phase_complete",
+        preserveCount: 1,
+      })
+      expect(logs.find((item) => item.event === "suggest_compact.gate_allowed")?.fields).toMatchObject({
+        toolCallID: "call_suggest",
+        kind: "phase_complete",
+        profile: "primary",
+        isSubagent: false,
+        currentTokens: 120_050,
+        threshold: 100_000,
+        window: 1_000_000,
+      })
+      expect(logs.find((item) => item.event === "suggest_compact.compaction_ended")?.fields).toMatchObject({
+        toolCallID: "call_suggest",
+        kind: "phase_complete",
+        tokensBefore: 120_050,
+      })
+      expect(postStepLog?.fields).toMatchObject({
+        toolCallID: "call_suggest",
+        kind: "phase_complete",
+        tokensBefore: 120_050,
+      })
+      expect(Number(postStepLog?.fields.tokensAfter)).toBeGreaterThan(0)
+      expect(Number(postStepLog?.fields.tokensAfter)).toBeLessThan(120_050)
+      expect(Number(postStepLog?.fields.tokensSaved)).toBe(120_050 - Number(postStepLog?.fields.tokensAfter))
     }),
   )
 
@@ -802,6 +915,12 @@ describe("suggest-compact runtime integration", () => {
       const activeContext = yield* sessions.context(created.session.id)
       expect(activeContext.some((message) => message.type === "compaction")).toBe(false)
       expect(JSON.stringify(requests[1].messages)).toContain("shell failed")
+
+      const rejected = sessionLogs(created.session.id).filter((item) => item.event === "suggest_compact.gate_rejected")
+      expect(rejected.map((item) => item.fields)).toMatchObject([
+        { toolCallID: "call_suggest_1", reason: "tool_failed", failedTools: "boom" },
+        { toolCallID: "call_suggest_2", reason: "concurrent_tool", concurrentTools: "echo" },
+      ])
     }),
   )
 
@@ -861,6 +980,16 @@ describe("suggest-compact runtime integration", () => {
       yield* sessions.prompt({ sessionID: created.session.id, text: "Parent work" })
       yield* sessions.wait(created.session.id)
       expect((yield* sessions.context(created.session.id)).some((message) => message.type === "compaction")).toBe(false)
+      expect(
+        sessionLogs(created.session.id).find((item) => item.event === "suggest_compact.gate_rejected")?.fields,
+      ).toMatchObject({
+        toolCallID: "call_parent",
+        profile: "primary",
+        isSubagent: false,
+        reason: "below_token_threshold",
+        currentTokens: 150_050,
+        threshold: 200_000,
+      })
 
       // 150k tokens: above subagent (100k) so child DOES compact.
       const childResponses = queueFor(150_000, "child-compacted")
@@ -868,6 +997,16 @@ describe("suggest-compact runtime integration", () => {
       yield* sessions.prompt({ sessionID: child.id, text: "Child work" })
       yield* sessions.wait(child.id)
       expect((yield* sessions.context(child.id)).some((message) => message.type === "compaction")).toBe(true)
+      const childPostStep = yield* waitForLog(child.id, "suggest_compact.compaction_post_step")
+      expect(childPostStep?.fields).toMatchObject({
+        toolCallID: "call_child-compacted",
+        profile: "subagent",
+        isSubagent: true,
+        tokensBefore: 150_050,
+        tokensAfter: 0,
+      })
+      expect(childPostStep?.fields.tokensSaved).toBeUndefined()
+      expect(childPostStep?.fields.compressionRatio).toBeUndefined()
     }),
   )
 
@@ -1083,6 +1222,19 @@ describe("suggest-compact runtime integration", () => {
         "Compaction suggestion skipped (a recent suggestion was declined)",
       )
       expect((yield* sessions.context(created.session.id)).some((message) => message.type === "compaction")).toBe(false)
+
+      const logs = sessionLogs(created.session.id)
+      expect(logs.find((item) => item.event === "suggest_compact.gate_rejected")?.fields).toMatchObject({
+        toolCallID: "call_suggest_1",
+        reason: "below_token_threshold",
+        currentTokens: 100_050,
+        threshold: 200_000,
+      })
+      expect(logs.find((item) => item.event === "suggest_compact.precheck_skipped")?.fields).toMatchObject({
+        toolCallID: "call_suggest_2",
+        reason: "backoff",
+        rejectBackoffSteps: 3,
+      })
     }),
   )
 
@@ -1131,7 +1283,7 @@ describe("suggest-compact runtime integration", () => {
                     yield* callback(event)
                   })) as never,
                 options as never,
-              )) as AdaptedContext["session"]["hook"],
+              )) as PluginContext["session"]["hook"],
           },
         }),
       )
@@ -1173,6 +1325,63 @@ describe("suggest-compact runtime integration", () => {
       expect(proposalAfterTransientFailure).toMatchObject({
         toolCallID: "call_suggest_transient",
         kind: "phase_complete",
+      })
+
+      const admitError = yield* waitForLog(
+        created.session.id,
+        "suggest_compact.error",
+        (entry) => entry.fields.phase === "compact_admit",
+      )
+      expect(admitError?.level).toBe("Warn")
+      const untriggered = yield* waitForLog(created.session.id, "suggest_compact.proposal_untriggered")
+      expect(untriggered?.fields).toMatchObject({
+        toolCallID: "call_suggest_transient",
+        outcome: "succeeded",
+      })
+    }),
+  )
+
+  it.live("logs compaction_failed when a plugin-triggered compaction summary fails", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      const sessions = yield* Session.Service
+      yield* mountPlugin(created.location, {
+        primary: { minTokens: 100_000, minRatio: 0.3, cooldownSteps: 1 },
+      })
+
+      const fatal = new AIError({
+        reason: new AIError.Provider({ message: "Compaction provider error", problem: "unknown" }),
+      })
+      const responses = [
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_fail",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Done phase",
+                next_work: "Next phase",
+              },
+            },
+          ],
+          150_000,
+        ),
+        TestLLM.failAfter(fatal),
+        TestLLM.text("Continued after compaction failure", "after-fail"),
+      ]
+      yield* TestLLM.Test.use((llm) => llm.serve(() => responses.shift() ?? TestLLM.text("Done", "done")))
+
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Run failing compaction" })
+      yield* sessions.wait(created.session.id)
+
+      const failedLog = yield* waitForLog(created.session.id, "suggest_compact.compaction_failed")
+      expect(failedLog?.level).toBe("Warn")
+      expect(failedLog?.fields).toMatchObject({
+        toolCallID: "call_suggest_fail",
+        kind: "phase_complete",
+        profile: "primary",
+        tokensBefore: 150_050,
       })
     }),
   )
