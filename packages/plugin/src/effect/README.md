@@ -152,6 +152,20 @@ restart recovery and the hook keeps running. Persist your own state if the loop 
 fails, fails the execution like any other session hook, so handle errors from slow or remote work such as a judge model
 call.
 
+Before each logical Session step is prepared and dispatched (after previous tool calls settle and before pending inbox
+prompts are promoted), the `experimental.step.before` hook runs. It does not run when the Session is going idle or on
+in-step retries, and runs at most once per logical step. Controls admitted inside the hook—such as a steered compaction
+via `ctx.session.compact()`—execute ahead of pending prompts before the step proceeds:
+
+```ts
+yield *
+  ctx.session.hook("experimental.step.before", (event) =>
+    event.continuing && shouldCompact(event.sessionID)
+      ? ctx.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.ignore)
+      : Effect.void,
+  )
+```
+
 ## Reloading A Domain
 
 When data captured by a transform changes, reload the affected domain:

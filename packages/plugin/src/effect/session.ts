@@ -206,6 +206,27 @@ export interface SessionIdle {
   readonly background: ReadonlyArray<SessionIdleBackground>
 }
 
+/**
+ * Runs at the safe boundary immediately before a logical Session step is prepared and dispatched,
+ * after all tool calls from any previous step have settled and before pending inbox prompts are
+ * promoted. It does not run when the Session is going idle or on in-step retries.
+ *
+ * Controls admitted by the hook (such as a steered compaction via `session.compact`) execute before
+ * the step proceeds, ahead of pending prompts, and the hook runs at most once per logical step.
+ * Experimental.
+ */
+export interface SessionStepBefore {
+  readonly sessionID: Session.ID
+  readonly agent: Agent.ID
+  readonly model: Model.Ref
+  /** 1-based step number within the current turn. */
+  readonly step: number
+  /** Agent step allowance when configured. */
+  readonly maxSteps?: number
+  /** True when continuing an active turn after tool calls; false when starting a fresh turn. */
+  readonly continuing: boolean
+}
+
 export interface SessionHooks {
   readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
@@ -221,6 +242,7 @@ export interface SessionHooks {
   readonly "experimental.ws.send": SessionWebSocketSend
   readonly "experimental.ws.receive": SessionWebSocketReceive
   readonly retry: SessionRetry
+  readonly "experimental.step.before": SessionStepBefore
   readonly "experimental.idle": SessionIdle
 }
 

@@ -37,6 +37,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
+import type { SessionRunnerModel } from "./model.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -107,6 +108,7 @@ const layer = Layer.effect(
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
+            let stepBeforeRan = false
             while (true) {
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
@@ -217,6 +219,23 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
+                  const resolved =
+                    !stepBeforeRan && (yield* hooks.has("session", "experimental.step.before"))
+                      ? yield* context
+                          .resolveModel(selected.session, { kind: "primary", agent: selected.agent.id })
+                          .pipe(Effect.orElseSucceed(() => undefined))
+                      : undefined
+                  if (resolved) {
+                    stepBeforeRan = true
+                    yield* hooks.trigger("session", "experimental.step.before", {
+                      sessionID,
+                      agent: selected.agent.id,
+                      model: resolved.ref,
+                      step: pending._tag === "Promote" ? 1 : step,
+                      maxSteps: selected.agent.info.steps,
+                      continuing: at._tag === "Continue",
+                    })
+                  }
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = yield* inbox.promote(
                     sessionID,
@@ -229,7 +248,7 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* loadContext(selected) }
+                  return { _tag: "Ready" as const, context: yield* loadContext(selected, resolved) }
                 }),
               )
               if (ready) return ready
@@ -257,8 +276,11 @@ const layer = Layer.effect(
       return selected
     })
 
-    const loadContext = Effect.fn("SessionRunner.loadContext")(function* (selected: SessionContext.Selection) {
-      const loaded = yield* context.load(selected)
+    const loadContext = Effect.fn("SessionRunner.loadContext")(function* (
+      selected: SessionContext.Selection,
+      resolved?: SessionRunnerModel.Resolved,
+    ) {
+      const loaded = yield* context.load(selected, resolved)
       if (selected.replModeKey !== undefined && CodeModeRepl.needsEmptyNotice(loaded.messages)) {
         if (yield* repl.isEmpty(db, selected.session.id, selected.replModeKey)) {
           yield* bus.publish(SessionEvent.Synthetic, {
@@ -267,7 +289,7 @@ const layer = Layer.effect(
             description: "Code Mode REPL reset",
             metadata: { notice: CodeModeRepl.NOTICE_KIND },
           })
-          return yield* context.load(selected)
+          return yield* context.load(selected, loaded.model)
         }
       }
       return loaded

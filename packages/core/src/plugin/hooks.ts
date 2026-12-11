@@ -109,7 +109,10 @@ const layer = Layer.effect(
     const has: Interface["has"] = (domain, name, providerID) =>
       Effect.sync(() =>
         (callbacks.get(key(domain, name)) ?? []).some(
-          (entry) => entry.options?.providerID === undefined || entry.options.providerID === providerID,
+          (entry) =>
+            providerID === undefined ||
+            entry.options?.providerID === undefined ||
+            entry.options.providerID === providerID,
         ),
       )
 

@@ -1474,6 +1474,215 @@ describe("SessionRunnerLLM", () => {
     expect(idles).toEqual([])
   })
 
+  scenario("runs experimental.step.before before each logical step with accurate metadata and skips idle", function* (s) {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 5
+      }),
+    )
+    const hooks = yield* PluginHooks.Service
+    let resolves = 0
+    s.modelResolveHook = Effect.sync(() => {
+      resolves++
+    })
+    const events: SessionHooks["experimental.step.before"][] = []
+    const matchedProvider: string[] = []
+    const mismatchedProvider: string[] = []
+    yield* hooks.register("session", "experimental.step.before", (event) => Effect.sync(() => events.push(event)))
+    yield* hooks.register(
+      "session",
+      "experimental.step.before",
+      (event) => Effect.sync(() => matchedProvider.push(event.model.providerID)),
+      { providerID: "fake" },
+    )
+    yield* hooks.register(
+      "session",
+      "experimental.step.before",
+      (event) => Effect.sync(() => mismatchedProvider.push(event.model.providerID)),
+      { providerID: "other" },
+    )
+    yield* s.llm.push(TestLLM.toolCall("call-echo", "echo", { text: "hello" }), TestLLM.text("Done", "text-done"))
+
+    yield* s.runPrompt("Start")
+
+    expect(s.requests).toHaveLength(2)
+    expect(events).toEqual([
+      {
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("fake-model") }),
+        step: 1,
+        maxSteps: 5,
+        continuing: false,
+      },
+      {
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("fake-model") }),
+        step: 2,
+        maxSteps: 5,
+        continuing: true,
+      },
+    ])
+    expect(matchedProvider).toEqual(["fake", "fake"])
+    expect(mismatchedProvider).toEqual([])
+    expect(resolves).toBe(2)
+  })
+
+  scenario("executes steered compaction admitted in experimental.step.before ahead of the current step", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    let compacted = false
+    yield* hooks.register("session", "experimental.step.before", (event) =>
+      Effect.gen(function* () {
+        if (!event.continuing || compacted) return
+        compacted = true
+        yield* s.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.orDie)
+      }),
+    )
+    yield* s.llm.push(
+      TestLLM.toolCall("call-echo", "echo", { text: "phase 1" }),
+      TestLLM.text("## Objective\n- compacted before step 2", "step-before-summary"),
+      TestLLM.text("Step 2 answer", "step-2-text"),
+    )
+
+    yield* s.runPrompt("Start phase 1")
+
+    expect(s.requests).toHaveLength(3)
+    // Request 1 is the compaction summary call; Request 2 is step 2 starting from the new checkpoint.
+    expect(userTexts(s.requests[1]).at(-1)).toContain("## Objective")
+    expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- compacted before step 2\n</summary>")
+    expect(yield* s.context).toMatchObject([
+      { type: "compaction", status: "completed", reason: "manual" },
+      Expected.assistant({}, [Expected.text("Step 2 answer")]),
+    ])
+  })
+
+  scenario(
+    "preserves pending user prompts when experimental.step.before compacts on a fresh turn",
+    function* (s) {
+      yield* s.llm.push(TestLLM.text("Old topic reply", "old-reply"))
+      yield* s.runPrompt("Old topic question")
+      s.requests.length = 0
+
+      const hooks = yield* PluginHooks.Service
+      let compacted = false
+      yield* hooks.register("session", "experimental.step.before", (event) =>
+        Effect.gen(function* () {
+          if (compacted) return
+          compacted = true
+          yield* s.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.orDie)
+        }),
+      )
+      yield* s.llm.push(
+        TestLLM.text("## Objective\n- summarized old topic", "fresh-turn-summary"),
+        TestLLM.text("New topic reply", "new-reply"),
+      )
+
+      yield* s.runPrompt("Brand new topic")
+
+      expect(s.requests).toHaveLength(2)
+      // Compaction summarized the old history without swallowing the pending prompt.
+      expect(JSON.stringify(s.requests[0].messages)).not.toContain("Brand new topic")
+      expect(userTexts(s.requests[1])[0]).toContain("<summary>\n## Objective\n- summarized old topic\n</summary>")
+      expect(userTexts(s.requests[1])).toContain("Brand new topic")
+      expect(yield* s.context).toMatchObject([
+        { type: "compaction", status: "completed", reason: "manual" },
+        Expected.user("Brand new topic"),
+        Expected.assistant({}, [Expected.text("New topic reply")]),
+      ])
+    },
+  )
+
+  scenario(
+    "preserves mid-turn steer prompts when experimental.step.before compacts before continuation",
+    function* (s) {
+      const hooks = yield* PluginHooks.Service
+      let compacted = false
+      yield* hooks.register("session", "experimental.step.before", (event) =>
+        Effect.gen(function* () {
+          if (!event.continuing || compacted) return
+          compacted = true
+          yield* s.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.orDie)
+        }),
+      )
+      yield* s.admit("Run tool")
+      yield* s.llm.push(
+        TestLLM.toolCall("call-echo", "echo", { text: "working" }),
+        TestLLM.text("## Objective\n- compacted before steer", "steer-summary"),
+        TestLLM.text("Handled steer", "steer-reply"),
+      )
+      const tools = yield* s.blockTools()
+      const run = yield* s.resume.pipe(Effect.forkChild)
+      yield* tools.started
+      yield* s.session.prompt({ sessionID, text: "Mid-turn steer", delivery: "steer", resume: false })
+      yield* tools.release
+      yield* Fiber.join(run)
+
+      expect(s.requests).toHaveLength(3)
+      expect(JSON.stringify(s.requests[1].messages)).not.toContain("Mid-turn steer")
+      expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- compacted before steer\n</summary>")
+      expect(userTexts(s.requests[2])).toContain("Mid-turn steer")
+      expect(yield* s.context).toMatchObject([
+        { type: "compaction", status: "completed", reason: "manual" },
+        Expected.user("Mid-turn steer"),
+        Expected.assistant({}, [Expected.text("Handled steer")]),
+      ])
+    },
+  )
+
+  scenario("does not re-run experimental.step.before on in-step retries", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const steps: number[] = []
+    yield* hooks.register("session", "experimental.step.before", (event) => Effect.sync(() => steps.push(event.step)))
+    yield* s.admit("Retry once")
+    yield* s.llm.push(
+      TestLLM.failAfter(
+        rateLimited(5_000),
+        StreamEvent.textStart({ id: "step-before-retry-partial" }),
+        StreamEvent.textDelta({ id: "step-before-retry-partial", text: "Partial" }),
+      ),
+      TestLLM.text("Recovered", "step-before-retry-recovered"),
+    )
+
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("5000 millis")
+    yield* Fiber.join(run)
+
+    expect(s.requests).toHaveLength(2)
+    expect(steps).toEqual([1])
+  })
+
+  scenario(
+    "bounds experimental.step.before to once per logical step even when it unconditionally compacts",
+    function* (s) {
+      yield* s.llm.push(TestLLM.text("Seed history", "seed-reply"))
+      yield* s.runPrompt("Seed")
+      s.requests.length = 0
+
+      const hooks = yield* PluginHooks.Service
+      let calls = 0
+      yield* hooks.register("session", "experimental.step.before", (event) =>
+        Effect.gen(function* () {
+          calls++
+          yield* s.session.compact({ sessionID: event.sessionID, delivery: "steer" }).pipe(Effect.orDie)
+        }),
+      )
+      yield* s.llm.push(
+        TestLLM.text("## Objective\n- bounded compaction", "bounded-summary"),
+        TestLLM.text("Final answer", "bounded-final"),
+      )
+
+      yield* s.runPrompt("Next turn")
+
+      expect(calls).toBe(1)
+      expect(s.requests).toHaveLength(2)
+      expect(userTexts(s.requests[1])[0]).toContain("<summary>\n## Objective\n- bounded compaction\n</summary>")
+    },
+  )
+
   scenario("executes the tool advertised before a registry reload", function* (s) {
     const registry = yield* Tool.Service
     const scope = yield* Scope.make()
