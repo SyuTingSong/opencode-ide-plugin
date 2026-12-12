@@ -151,10 +151,17 @@ prompts are promoted), the `experimental.step.before` hook runs. It does not run
 in-step retries, and runs at most once per logical step. Controls admitted inside the hook—such as a steered compaction
 via `ctx.session.compact()`—execute ahead of pending prompts before the step proceeds:
 
+`experimental.step.before` runs after primary model resolution and previous tool calls settle, before pending inbox
+prompts are promoted (at most once per logical step; skipped when going idle or on in-step retries). Like other session
+hooks, throwing rejects the execution, so catch non-fatal errors inside the callback:
+
 ```ts
 await ctx.session.hook("experimental.step.before", async (event) => {
-  if (event.continuing && shouldCompact(event.sessionID)) {
+  if (!event.continuing || !shouldCompact(event.sessionID)) return
+  try {
     await ctx.session.compact({ sessionID: event.sessionID, delivery: "steer" })
+  } catch {
+    // Non-fatal: let the step proceed if compaction cannot be admitted.
   }
 })
 ```

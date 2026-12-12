@@ -230,7 +230,7 @@ const layer = Layer.effect(
                     yield* hooks.trigger("session", "experimental.step.before", {
                       sessionID,
                       agent: selected.agent.id,
-                      model: resolution.success.ref,
+                      model: { ...resolution.success.ref },
                       step: pending._tag === "Promote" ? 1 : step,
                       maxSteps: selected.agent.info.steps,
                       continuing: at._tag === "Continue",

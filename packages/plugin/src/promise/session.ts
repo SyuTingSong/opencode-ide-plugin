@@ -208,11 +208,14 @@ export interface SessionIdle {
 
 /**
  * Runs at the safe boundary immediately before a logical Session step is prepared and dispatched,
- * after all tool calls from any previous step have settled and before pending inbox prompts are
- * promoted. It does not run when the Session is going idle or on in-step retries.
+ * after primary model resolution and after all tool calls from any previous step have settled,
+ * before pending inbox prompts are promoted. It does not run when the Session is going idle or
+ * on in-step retries.
  *
  * Controls admitted by the hook (such as a steered compaction via `session.compact`) execute before
- * the step proceeds, ahead of pending prompts, and the hook runs at most once per logical step.
+ * the step proceeds, ahead of pending prompts, and the hook runs at most once per logical step
+ * (model resolution re-runs after an admitted control before the step streams). Like other session
+ * hooks, an unhandled error fails the execution, so handle non-fatal errors inside the callback.
  * Experimental.
  */
 export interface SessionStepBefore {

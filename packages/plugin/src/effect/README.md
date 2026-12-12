@@ -152,10 +152,12 @@ restart recovery and the hook keeps running. Persist your own state if the loop 
 fails, fails the execution like any other session hook, so handle errors from slow or remote work such as a judge model
 call.
 
-Before each logical Session step is prepared and dispatched (after previous tool calls settle and before pending inbox
-prompts are promoted), the `experimental.step.before` hook runs. It does not run when the Session is going idle or on
-in-step retries, and runs at most once per logical step. Controls admitted inside the hook—such as a steered compaction
-via `ctx.session.compact()`—execute ahead of pending prompts before the step proceeds:
+Before each logical Session step is prepared and dispatched (after primary model resolution and previous tool calls
+settle, and before pending inbox prompts are promoted), the `experimental.step.before` hook runs. It does not run when
+the Session is going idle or on in-step retries, and runs at most once per logical step. Controls admitted inside the
+hook—such as a steered compaction via `ctx.session.compact()`—execute ahead of pending prompts before the step proceeds.
+A hook that fails, fails the execution like any other session hook, so handle non-fatal errors (for example with
+`Effect.ignore` or `Effect.catchCause`) when the step should continue:
 
 ```ts
 yield *
