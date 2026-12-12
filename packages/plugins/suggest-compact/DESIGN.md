@@ -76,12 +76,12 @@ export interface SessionStepBefore {
 
 通过 `ctx.tool.transform` 注册 `suggest_compaction`，带 `options: { codemode: false }`，使其在 Code Mode 下仍是一等工具，而不是藏进 MCP 目录。
 
-| 字段 | 含义 |
-| :-- | :-- |
-| `kind` | `phase_complete` 或 `topic_switch` |
-| `completed` | 已完成阶段或旧话题的简短总结 |
-| `next_work` | 具体的后续工作；任务已完成、准备最终答复时禁止填写 |
-| `preserve` | 可选，最多 10 条必须保留的文件路径、决策、符号或约束 |
+| 字段        | 含义                                                 |
+| :---------- | :--------------------------------------------------- |
+| `kind`      | `phase_complete` 或 `topic_switch`                   |
+| `completed` | 已完成阶段或旧话题的简短总结                         |
+| `next_work` | 具体的后续工作；任务已完成、准备最终答复时禁止填写   |
+| `preserve`  | 可选，最多 10 条必须保留的文件路径、决策、符号或约束 |
 
 工具会做一次廉价预检（已明显低于硬门槛，或处于退避期），两种结果都返回中性文本，因此后续驳回不会被模型理解为"已经压缩过"。被接受的建议同时留在内存并镜像到插件 storage，重启不丢。
 
@@ -93,15 +93,15 @@ export interface SessionStepBefore {
 
 全部满足才放行 `ctx.session.compact({ sessionID, delivery: "steer" })`：
 
-| # | 门控项 | 判定 | 默认值 |
-| :-: | :-- | :-- | :-- |
-| 1 | 存在待决建议 | 未过期、未消费 | 必须 |
-| 2 | 并发工具完整性 | 提出建议的 assistant 消息内没有失败工具；`requireExclusiveStep` 为真时不得同时调用 `suggest_compaction` 以外的工具 | 全部成功 + 独占 |
-| 3 | Token 双门槛 | `tokens >= min(minTokens, floor(window * minRatio))`，tokens = input + cache read + cache write + output + reasoning | subagent `min(140k, 25%)`、主会话 `min(200k, 30%)`、话题切换 `min(60k, 10%)` |
-| 4 | Step 冷却期 | 活跃 epoch 内非错误 assistant 消息条数 `>= cooldownSteps` | subagent `8`、主会话 `6`、话题切换 `3` |
-| 5 | 拒绝退避期 | 距上次驳回至少 `rejectBackoffSteps` 步 | `3` |
-| 6 | 剩余步数保护 | 设置 `maxSteps` 时 `maxSteps - step >= minRemainingSteps` | `2` |
-| 7 | 防重复压缩 | 最后一条消息不是 compaction | 必须 |
+|  #  | 门控项         | 判定                                                                                                                                                        | 默认值                                                                       |
+| :-: | :------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+|  1  | 存在待决建议   | 未过期、未消费                                                                                                                                              | 必须                                                                         |
+|  2  | 并发工具完整性 | 提出建议的 assistant 消息内没有失败工具；`requireExclusiveStep` 为真时不得同时调用 `suggest_compaction` 以外的工具                                          | 全部成功 + 独占                                                              |
+|  3  | Token 双门槛   | `tokens >= min(minTokens, floor(window * minRatio))`，tokens = input + cache read + cache write（与内核 `promptTokens` 口径一致，排除 output 与 reasoning） | subagent `min(140k, 25%)`、主会话 `min(200k, 30%)`、话题切换 `min(60k, 10%)` |
+|  4  | Step 冷却期    | 活跃 epoch 内非错误 assistant 消息条数 `>= cooldownSteps`                                                                                                   | subagent `8`、主会话 `6`、话题切换 `3`                                       |
+|  5  | 拒绝退避期     | 距上次驳回至少 `rejectBackoffSteps` 步                                                                                                                      | `3`                                                                          |
+|  6  | 剩余步数保护   | 设置 `maxSteps` 时 `maxSteps - step >= minRemainingSteps`                                                                                                   | `2`                                                                          |
+|  7  | 防重复压缩     | 最后一条消息不是 compaction                                                                                                                                 | 必须                                                                         |
 
 阈值读取的是最近一条与当前 model + agent 匹配的 assistant 计量；在出现这样的计量之前恒为 0（低于所有门槛），因此新会话或切换模型后不会误放行。`window` 在两者都存在时取 `min(limit.input, limit.context)`。双门槛正是为了让一套配置同时适配 1M 窗口（不至于太晚）与 128k 窗口（不至于过高）。冷却期从活跃 epoch 重算，重启后依然准确，也天然包含 `/compact` 与自动压缩。
 
@@ -113,17 +113,17 @@ export interface SessionStepBefore {
 
 所有日志统一带 `plugin=opencode.suggest-compact` 与 `sessionID`：
 
-| 事件 (`message`) | 级别 | 含义与关键字段 |
-| :-- | :-- | :-- |
-| `suggest_compact.proposed` | `INFO` | 工具通过预检并登记建议（`kind`、`preserveCount`、`toolCallID`） |
-| `suggest_compact.precheck_skipped` | `INFO` | 工具执行期预检跳过（`reason=cooldown\|backoff`、`projectedSteps`、阈值步数） |
-| `suggest_compact.gate_rejected` | `INFO` | 门控驳回（`reason`、`detail`、`profile`、`isSubagent`、`model`、`agent`、`completedSteps`、`cooldownSteps`，以及对应数值现场如 `currentTokens`/`threshold`/`window`、`step`/`maxSteps`、`failedTools`/`concurrentTools`）。无匹配计量单独记为 `no_matching_measurement`，`stale_proposal` 细分 `not_in_epoch`/`assistant_error`/`superseded` |
-| `suggest_compact.gate_allowed` | `INFO` | 门控放行且 `session.compact` 入队成功（`profile`、`currentTokens`、`threshold`、`window`、`completedSteps`、`step`） |
-| `suggest_compact.compaction_ended` | `INFO` | 本插件触发的压缩完成（`tokensBefore`、`summaryChars`、`compactionTokens`、`compactionCost`） |
-| `suggest_compact.compaction_post_step` | `INFO` | 压缩后首个 `session.step.ended` 实测上下文（`tokensBefore`、`tokensAfter`；当 `tokensAfter > 0` 时计算 `tokensSaved` 与 `compressionRatio`） |
-| `suggest_compact.compaction_failed` | `WARN` | 本插件触发的压缩失败（`tokensBefore`、`errorType`、`errorMessage`） |
-| `suggest_compact.proposal_untriggered` | `INFO` | 回合结束/失败/中断时仍有未消费的待决建议（`outcome`） |
-| `suggest_compact.error` | `WARN` | `hydrate` / `storage_set` / `storage_remove` / `gate_fetch` / `compact_admit` / `event_stream` 异常 |
+| 事件 (`message`)                       | 级别   | 含义与关键字段                                                                                                                                                                                                                                                                                                                               |
+| :------------------------------------- | :----- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `suggest_compact.proposed`             | `INFO` | 工具通过预检并登记建议（`kind`、`preserveCount`、`toolCallID`）                                                                                                                                                                                                                                                                              |
+| `suggest_compact.precheck_skipped`     | `INFO` | 工具执行期预检跳过（`reason=cooldown\|backoff`、`projectedSteps`、阈值步数）                                                                                                                                                                                                                                                                 |
+| `suggest_compact.gate_rejected`        | `INFO` | 门控驳回（`reason`、`detail`、`profile`、`isSubagent`、`model`、`agent`、`completedSteps`、`cooldownSteps`，以及对应数值现场如 `currentTokens`/`threshold`/`window`、`step`/`maxSteps`、`failedTools`/`concurrentTools`）。无匹配计量单独记为 `no_matching_measurement`，`stale_proposal` 细分 `not_in_epoch`/`assistant_error`/`superseded` |
+| `suggest_compact.gate_allowed`         | `INFO` | 门控放行且 `session.compact` 入队成功（`profile`、`currentTokens`、`threshold`、`window`、`completedSteps`、`step`）                                                                                                                                                                                                                         |
+| `suggest_compact.compaction_ended`     | `INFO` | 本插件触发的压缩完成（`tokensBefore`、`summaryChars`、`compactionTokens`、`compactionCost`）                                                                                                                                                                                                                                                 |
+| `suggest_compact.compaction_post_step` | `INFO` | 压缩后首个 `session.step.ended` 实测上下文（`tokensBefore`、`tokensAfter`；当 `tokensAfter > 0` 时计算 `tokensSaved` 与 `compressionRatio`）                                                                                                                                                                                                 |
+| `suggest_compact.compaction_failed`    | `WARN` | 本插件触发的压缩失败（`tokensBefore`、`errorType`、`errorMessage`）                                                                                                                                                                                                                                                                          |
+| `suggest_compact.proposal_untriggered` | `INFO` | 回合结束/失败/中断时仍有未消费的待决建议（`outcome`）                                                                                                                                                                                                                                                                                        |
+| `suggest_compact.error`                | `WARN` | `hydrate` / `storage_set` / `storage_remove` / `gate_fetch` / `compact_admit` / `event_stream` 异常                                                                                                                                                                                                                                          |
 
 排查单个会话：
 
@@ -149,11 +149,11 @@ rg 'plugin=opencode\.suggest-compact.*sessionID=<id>' ~/.local/share/opencode/lo
 
 ## 8. 已知取舍
 
-| 取舍 | 影响 | 缓解 / 后续演进 |
-| :-- | :-- | :-- |
-| 无单次 `keep` 覆写 | `topic_switch` 时仍会按全局配置在 `<recent-context>` 保留最近消息 | 用聚焦指令引导摘要忽略旧话题；若残留明显，再给 `Session.compact` 加可选 `keep` |
-| `reason` 仍为 `"manual"` | 插件压缩与用户 `/compact` 在 TUI 历史里无法区分 | 插件通过 `opencode*.log` 结构化日志区分并记录完整漏斗与前后 token 收益；若 TUI 需要原生区分，再扩展 compaction payload |
-| 模型可能在收尾时误调工具 | 工具调用令 `needsContinuation` 为真，多跑一次收尾 step | 必填 `next_work` + 系统引导；若仍偶发，给引擎补充非延续工具标记 |
+| 取舍                     | 影响                                                              | 缓解 / 后续演进                                                                                                        |
+| :----------------------- | :---------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| 无单次 `keep` 覆写       | `topic_switch` 时仍会按全局配置在 `<recent-context>` 保留最近消息 | 用聚焦指令引导摘要忽略旧话题；若残留明显，再给 `Session.compact` 加可选 `keep`                                         |
+| `reason` 仍为 `"manual"` | 插件压缩与用户 `/compact` 在 TUI 历史里无法区分                   | 插件通过 `opencode*.log` 结构化日志区分并记录完整漏斗与前后 token 收益；若 TUI 需要原生区分，再扩展 compaction payload |
+| 模型可能在收尾时误调工具 | 工具调用令 `needsContinuation` 为真，多跑一次收尾 step            | 必填 `next_work` + 系统引导；若仍偶发，给引擎补充非延续工具标记                                                        |
 
 ## 9. 验证
 

@@ -276,8 +276,12 @@ function nonNegativeInt(value: number | undefined, fallback: number) {
   return Math.floor(value)
 }
 
+export function promptTokens(tokens: GateTokens) {
+  return tokens.input + tokens.cache.read + tokens.cache.write
+}
+
 export function totalTokens(tokens: GateTokens) {
-  return tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning
+  return promptTokens(tokens) + tokens.output + tokens.reasoning
 }
 
 export function inputWindow(limit: { readonly context: number; readonly input?: number }) {
@@ -288,9 +292,7 @@ function isToolPart(part: { readonly type: string }): part is GateToolPart {
   return part.type === "tool" && "state" in part && "id" in part && "name" in part
 }
 
-function isAssistantMessage(
-  message: GateMessage,
-): message is Extract<GateMessage, { readonly type: "assistant" }> {
+function isAssistantMessage(message: GateMessage): message is Extract<GateMessage, { readonly type: "assistant" }> {
   return message.type === "assistant" && "content" in message
 }
 
@@ -331,11 +333,7 @@ export function evaluateGate(input: GateInput): GateDecision {
   const selected = selectProfile(input)
   const profile = selected.profile
 
-  const reject = (
-    reason: GateRejectReason,
-    recordBackoff = true,
-    details: GateRejectDetails = {},
-  ): GateDecision => ({
+  const reject = (reason: GateRejectReason, recordBackoff = true, details: GateRejectDetails = {}): GateDecision => ({
     allow: false,
     reason,
     profile: selected.name,
@@ -399,7 +397,7 @@ export function evaluateGate(input: GateInput): GateDecision {
       isAssistantMessage(message) &&
       message.error === undefined &&
       message.tokens !== undefined &&
-      totalTokens(message.tokens) > 0,
+      promptTokens(message.tokens) > 0,
   )
   const window = input.modelLimit ? inputWindow(input.modelLimit) : undefined
   const threshold =
@@ -419,7 +417,7 @@ export function evaluateGate(input: GateInput): GateDecision {
     })
   }
 
-  const currentTokens = totalTokens(latest.tokens)
+  const currentTokens = promptTokens(latest.tokens)
   if (currentTokens < threshold) {
     return reject("below_token_threshold", true, {
       currentTokens,
@@ -809,7 +807,7 @@ export default Plugin.define({
               const post = pendingPostCompaction.get(sessionID)
               if (!post) return
               pendingPostCompaction.delete(sessionID)
-              const tokensAfter = totalTokens(event.data.tokens)
+              const tokensAfter = promptTokens(event.data.tokens)
               const hasMeasurement = tokensAfter > 0 && post.tokensBefore > 0
               yield* Effect.logInfo("suggest_compact.compaction_post_step", {
                 plugin: PLUGIN_ID,
@@ -921,12 +919,7 @@ export default Plugin.define({
               activeCompactionFocus.delete(sessionID)
               inFlightCompaction.delete(sessionID)
               pendingPostCompaction.delete(sessionID)
-              yield* catchLogged(
-                ctx.storage.remove(proposalKey(sessionID)),
-                "storage_remove",
-                { sessionID },
-                undefined,
-              )
+              yield* catchLogged(ctx.storage.remove(proposalKey(sessionID)), "storage_remove", { sessionID }, undefined)
             }
           }),
         ),
