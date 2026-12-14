@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@opencode/plugin-suggest-compact",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "Semantic-driven context compaction plugin for OpenCode",
   "type": "module",
   "license": "MIT",
