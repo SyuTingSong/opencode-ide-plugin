@@ -17,7 +17,6 @@ export interface Options {
   readonly topicSwitch?: Partial<ThresholdProfile>
   readonly rejectBackoffSteps?: number
   readonly minRemainingSteps?: number
-  readonly requireExclusiveStep?: boolean
 }
 
 export interface ResolvedOptions {
@@ -26,7 +25,6 @@ export interface ResolvedOptions {
   readonly topicSwitch: ThresholdProfile
   readonly rejectBackoffSteps: number
   readonly minRemainingSteps: number
-  readonly requireExclusiveStep: boolean
 }
 
 export const DEFAULTS: ResolvedOptions = {
@@ -35,7 +33,6 @@ export const DEFAULTS: ResolvedOptions = {
   topicSwitch: { minTokens: 60_000, minRatio: 0.1, cooldownSteps: 3 },
   rejectBackoffSteps: 3,
   minRemainingSteps: 2,
-  requireExclusiveStep: true,
 }
 
 const CompactionKind = Schema.Literals(["phase_complete", "topic_switch"])
@@ -86,7 +83,6 @@ const OptionsSchema = Schema.Struct({
   topicSwitch: Schema.optionalKey(PartialProfileSchema),
   rejectBackoffSteps: Schema.optionalKey(Schema.Finite),
   minRemainingSteps: Schema.optionalKey(Schema.Finite),
-  requireExclusiveStep: Schema.optionalKey(Schema.Boolean),
 })
 
 const decodeOptions = Schema.decodeUnknownOption(OptionsSchema)
@@ -105,7 +101,6 @@ When to call \`${TOOL_NAME}\`:
 When NOT to call \`${TOOL_NAME}\`:
 - Never call it when the task is complete and you are ready to give your final response or report back to the user or parent session.
 - Never call it mid-phase (for example after edits that have not been verified yet, or while investigating a failing test or error).
-- Never call \`${TOOL_NAME}\` in parallel with file-editing, shell, or other tools—call it alone in its own step.
 
 Suggestions are evaluated automatically at the next safe step boundary; treat the tool confirmation neutrally and proceed with your planned next work.`
 
@@ -157,7 +152,10 @@ export interface GateToolPart {
   readonly type: "tool"
   readonly id: string
   readonly name: string
-  readonly state: { readonly status: string }
+  readonly state: {
+    readonly status: string
+    readonly metadata?: Readonly<Record<string, unknown>>
+  }
 }
 
 export type GateMessage =
@@ -194,12 +192,13 @@ export interface GateInput {
 
 export type GateProfileName = "subagent" | "primary" | "topic_switch"
 
+export type FocusMode = "full" | "preserve_only" | "topic_only" | "none"
+
 export type StaleProposalDetail = "not_in_epoch" | "assistant_error" | "superseded"
 
 export type GateRejectReason =
   | "stale_proposal"
   | "tool_failed"
-  | "concurrent_tool"
   | "already_compacted"
   | "remaining_steps"
   | "cooldown"
@@ -210,7 +209,6 @@ export type GateRejectReason =
 export interface GateRejectDetails {
   readonly detail?: StaleProposalDetail
   readonly failedTools?: ReadonlyArray<string>
-  readonly concurrentTools?: ReadonlyArray<string>
   readonly step?: number
   readonly maxSteps?: number
   readonly minRemainingSteps?: number
@@ -231,6 +229,8 @@ export type GateDecision =
       readonly threshold: number
       readonly window: number | undefined
       readonly epochStartID: string | undefined
+      readonly concurrentTools: ReadonlyArray<string>
+      readonly focusMode: FocusMode
     }
   | ({
       readonly allow: false
@@ -255,7 +255,6 @@ export function parseOptions(raw: unknown): ResolvedOptions {
     topicSwitch: mergeProfile(DEFAULTS.topicSwitch, value.topicSwitch),
     rejectBackoffSteps: nonNegativeInt(value.rejectBackoffSteps, DEFAULTS.rejectBackoffSteps),
     minRemainingSteps: nonNegativeInt(value.minRemainingSteps, DEFAULTS.minRemainingSteps),
-    requireExclusiveStep: value.requireExclusiveStep ?? DEFAULTS.requireExclusiveStep,
   }
 }
 
@@ -290,6 +289,16 @@ export function inputWindow(limit: { readonly context: number; readonly input?: 
 
 function isToolPart(part: { readonly type: string }): part is GateToolPart {
   return part.type === "tool" && "state" in part && "id" in part && "name" in part
+}
+
+function isToolFailed(tool: GateToolPart) {
+  if (tool.state.status !== "completed") return true
+  const metadata = tool.state.metadata
+  if (!metadata) return false
+  if (typeof metadata.exit === "number" && metadata.exit !== 0) return true
+  if (typeof metadata.signal === "string" && metadata.signal.length > 0) return true
+  if (metadata.timeout === true || metadata.killed === true) return true
+  return false
 }
 
 function isAssistantMessage(message: GateMessage): message is Extract<GateMessage, { readonly type: "assistant" }> {
@@ -359,15 +368,12 @@ export function evaluateGate(input: GateInput): GateDecision {
   if (superseded) return reject("stale_proposal", false, { detail: "superseded" })
 
   const tools = assistant.content.filter(isToolPart)
-  const failedTools = tools.filter((tool) => tool.state.status !== "completed").map((tool) => tool.name)
+  const failedTools = tools.filter(isToolFailed).map((tool) => tool.name)
   if (failedTools.length > 0) return reject("tool_failed", true, { failedTools })
 
-  if (input.options.requireExclusiveStep) {
-    const concurrentTools = tools
-      .filter((tool) => tool.name !== TOOL_NAME || tool.id !== input.proposal.toolCallID)
-      .map((tool) => tool.name)
-    if (concurrentTools.length > 0) return reject("concurrent_tool", true, { concurrentTools })
-  }
+  const concurrentTools = tools
+    .filter((tool) => tool.name !== TOOL_NAME || tool.id !== input.proposal.toolCallID)
+    .map((tool) => tool.name)
 
   if (input.messages.at(-1)?.type === "compaction") return reject("already_compacted", false)
 
@@ -426,6 +432,16 @@ export function evaluateGate(input: GateInput): GateDecision {
     })
   }
 
+  const hasPreserve = (input.proposal.preserve?.length ?? 0) > 0
+  const focusMode: FocusMode =
+    concurrentTools.length === 0
+      ? "full"
+      : hasPreserve
+        ? "preserve_only"
+        : input.proposal.kind === "topic_switch"
+          ? "topic_only"
+          : "none"
+
   return {
     allow: true,
     profile: selected.name,
@@ -435,30 +451,44 @@ export function evaluateGate(input: GateInput): GateDecision {
     threshold,
     window,
     epochStartID,
+    concurrentTools,
+    focusMode,
   }
 }
 
-export function buildFocusPrompt(proposal: Proposal) {
-  const preserveLines =
-    proposal.preserve && proposal.preserve.length > 0
-      ? `\nMust preserve verbatim (files, decisions, symbols, constraints):\n${proposal.preserve
-          .slice(0, MAX_PRESERVE_ITEMS)
-          .map((item) => `- ${item}`)
-          .join("\n")}`
-      : ""
+export function buildFocusPrompt(proposal: Proposal, options?: { readonly narrative?: boolean }) {
+  const preserveItems = proposal.preserve?.slice(0, MAX_PRESERVE_ITEMS) ?? []
+  const preserveBlock =
+    preserveItems.length > 0
+      ? `Must preserve verbatim (files, decisions, symbols, constraints):\n${preserveItems.map((item) => `- ${item}`).join("\n")}`
+      : undefined
+
+  if (options?.narrative === false) {
+    if (proposal.kind === "topic_switch") {
+      return [
+        "Compaction focus (topic switch):",
+        "Condense the earlier topic aggressively to only essential background and keep context needed for the new topic.",
+        ...(preserveBlock ? [preserveBlock] : []),
+      ].join("\n")
+    }
+    if (!preserveBlock) return undefined
+    return ["Compaction focus (phase complete):", preserveBlock].join("\n")
+  }
 
   if (proposal.kind === "topic_switch") {
     return [
       "Compaction focus (topic switch):",
       `Condense the concluding topic aggressively to only essential background: ${proposal.completed}`,
-      `Prioritize preparing the next agent for the new topic under \`## Next Move\`: ${proposal.next_work}${preserveLines}`,
+      `Prioritize preparing the next agent for the new topic under \`## Next Move\`: ${proposal.next_work}`,
+      ...(preserveBlock ? [preserveBlock] : []),
     ].join("\n")
   }
 
   return [
     "Compaction focus (phase complete):",
     `Consolidate outcomes and verified artifacts from the completed phase: ${proposal.completed}`,
-    `Record the upcoming work clearly under \`## Next Move\`: ${proposal.next_work}${preserveLines}`,
+    `Record the upcoming work clearly under \`## Next Move\`: ${proposal.next_work}`,
+    ...(preserveBlock ? [preserveBlock] : []),
   ].join("\n")
 }
 
@@ -469,8 +499,7 @@ function appendGuidance(event: Pick<SessionContext, "system" | "tools">) {
   event.system[0] = { ...first, text: `${first.text}\n\n${GUIDANCE}` }
 }
 
-function appendFocusMessage(event: SessionCompaction, proposal: Proposal) {
-  const text = buildFocusPrompt(proposal)
+function appendFocusMessage(event: SessionCompaction, text: string) {
   event.messages.push({
     role: "user",
     content: [{ type: "text", text }],
@@ -499,7 +528,6 @@ function rejectLogFields(decision: Extract<GateDecision, { readonly allow: false
     ...(decision.lastRejectedStep !== undefined ? { lastRejectedStep: decision.lastRejectedStep } : {}),
     ...(decision.rejectBackoffSteps !== undefined ? { rejectBackoffSteps: decision.rejectBackoffSteps } : {}),
     ...(decision.failedTools !== undefined ? { failedTools: decision.failedTools.join(",") } : {}),
-    ...(decision.concurrentTools !== undefined ? { concurrentTools: decision.concurrentTools.join(",") } : {}),
   }
 }
 
@@ -526,7 +554,7 @@ export default Plugin.define({
     const config = parseOptions(ctx.options)
     const sessions = new Map<string, SessionState>()
     const pendingProposals = new Map<string, Proposal>()
-    const activeCompactionFocus = new Map<string, Proposal>()
+    const activeCompactionFocus = new Map<string, string>()
     const inFlightCompaction = new Map<string, InFlightCompaction>()
     const pendingPostCompaction = new Map<string, PendingPostCompaction>()
     const untriggeredLogged = new WeakSet<Proposal>()
@@ -580,7 +608,7 @@ export default Plugin.define({
         name: TOOL_NAME,
         options: { codemode: false },
         description:
-          "Suggest compacting conversation context at a clean semantic boundary (after finishing and verifying a logical phase, or on a topic switch). Never call when finishing the task or in parallel with other tools.",
+          "Suggest compacting conversation context at a clean semantic boundary (after finishing and verifying a logical phase, or on a topic switch). Never call when finishing the task.",
         input: SuggestCompactionInput,
         output: SuggestCompactionOutput,
         execute: (input, context) =>
@@ -748,7 +776,10 @@ export default Plugin.define({
 
         const state = existingState ?? getState(event.sessionID)
         state.stepsSinceCompaction = decision.completedSteps
-        activeCompactionFocus.set(event.sessionID, stored)
+        const focusText = buildFocusPrompt(stored, { narrative: decision.focusMode === "full" })
+        if (focusText !== undefined) {
+          activeCompactionFocus.set(event.sessionID, focusText)
+        }
         inFlightCompaction.set(event.sessionID, {
           proposal: stored,
           profile: decision.profile,
@@ -771,6 +802,8 @@ export default Plugin.define({
         yield* Effect.logInfo("suggest_compact.gate_allowed", {
           ...baseLog,
           profile: decision.profile,
+          focusMode: decision.focusMode,
+          ...(decision.concurrentTools.length > 0 ? { concurrentTools: decision.concurrentTools.join(",") } : {}),
           completedSteps: decision.completedSteps,
           cooldownSteps: decision.cooldownSteps,
           currentTokens: decision.currentTokens,

@@ -96,7 +96,7 @@ export interface SessionStepBefore {
 |  #  | 门控项         | 判定                                                                                                                                                        | 默认值                                                                       |
 | :-: | :------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
 |  1  | 存在待决建议   | 未过期、未消费                                                                                                                                              | 必须                                                                         |
-|  2  | 并发工具完整性 | 提出建议的 assistant 消息内没有失败工具；`requireExclusiveStep` 为真时不得同时调用 `suggest_compaction` 以外的工具                                          | 全部成功 + 独占                                                              |
+|  2  | 并发工具完整性 | 提出建议的 assistant 消息内没有失败工具（含 `status !== "completed"`，以及 `shell` 在 `metadata` 中报告的非零 `exit`、`signal`、`timeout` 或 `killed`；转后台运行的 `status: "running"` 不算失败）。允许同 step 并发其他工具，但聚焦注入会自动降级 | 全部成功（允许并发）                                                         |
 |  3  | Token 双门槛   | `tokens >= min(minTokens, floor(window * minRatio))`，tokens = input + cache read + cache write（与内核 `promptTokens` 口径一致，排除 output 与 reasoning） | subagent `min(140k, 25%)`、主会话 `min(200k, 30%)`、话题切换 `min(60k, 10%)` |
 |  4  | Step 冷却期    | 活跃 epoch 内非错误 assistant 消息条数 `>= cooldownSteps`                                                                                                   | subagent `8`、主会话 `6`、话题切换 `3`                                       |
 |  5  | 拒绝退避期     | 距上次驳回至少 `rejectBackoffSteps` 步                                                                                                                      | `3`                                                                          |
@@ -117,8 +117,8 @@ export interface SessionStepBefore {
 | :------------------------------------- | :----- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `suggest_compact.proposed`             | `INFO` | 工具通过预检并登记建议（`kind`、`preserveCount`、`toolCallID`）                                                                                                                                                                                                                                                                              |
 | `suggest_compact.precheck_skipped`     | `INFO` | 工具执行期预检跳过（`reason=cooldown\|backoff`、`projectedSteps`、阈值步数）                                                                                                                                                                                                                                                                 |
-| `suggest_compact.gate_rejected`        | `INFO` | 门控驳回（`reason`、`detail`、`profile`、`isSubagent`、`model`、`agent`、`completedSteps`、`cooldownSteps`，以及对应数值现场如 `currentTokens`/`threshold`/`window`、`step`/`maxSteps`、`failedTools`/`concurrentTools`）。无匹配计量单独记为 `no_matching_measurement`，`stale_proposal` 细分 `not_in_epoch`/`assistant_error`/`superseded` |
-| `suggest_compact.gate_allowed`         | `INFO` | 门控放行且 `session.compact` 入队成功（`profile`、`currentTokens`、`threshold`、`window`、`completedSteps`、`step`）                                                                                                                                                                                                                         |
+| `suggest_compact.gate_rejected`        | `INFO` | 门控驳回（`reason`、`detail`、`profile`、`isSubagent`、`model`、`agent`、`completedSteps`、`cooldownSteps`，以及对应数值现场如 `currentTokens`/`threshold`/`window`、`step`/`maxSteps`、`failedTools`）。无匹配计量单独记为 `no_matching_measurement`，`stale_proposal` 细分 `not_in_epoch`/`assistant_error`/`superseded` |
+| `suggest_compact.gate_allowed`         | `INFO` | 门控放行且 `session.compact` 入队成功（`profile`、`focusMode`、存在并发工具时的 `concurrentTools`、`currentTokens`、`threshold`、`window`、`completedSteps`、`step`） |
 | `suggest_compact.compaction_ended`     | `INFO` | 本插件触发的压缩完成（`tokensBefore`、`summaryChars`、`compactionTokens`、`compactionCost`）                                                                                                                                                                                                                                                 |
 | `suggest_compact.compaction_post_step` | `INFO` | 压缩后首个 `session.step.ended` 实测上下文（`tokensBefore`、`tokensAfter`；当 `tokensAfter > 0` 时计算 `tokensSaved` 与 `compressionRatio`）                                                                                                                                                                                                 |
 | `suggest_compact.compaction_failed`    | `WARN` | 本插件触发的压缩失败（`tokensBefore`、`errorType`、`errorMessage`）                                                                                                                                                                                                                                                                          |
@@ -133,19 +133,24 @@ rg 'plugin=opencode\.suggest-compact.*sessionID=<id>' ~/.local/share/opencode/lo
 
 ### 6.4 聚焦压缩
 
-门控放行时把该建议移入 `activeCompactionFocus`。`session.hook("compaction")` 一次性消费它，向 `event.messages` 末尾追加一条简短的 `Message.user(...)`：
+门控放行时把渲染后的聚焦指令存入 `activeCompactionFocus`（若无内容则跳过注入）。`session.hook("compaction")` 一次性消费它，向 `event.messages` 末尾追加一条简短的 `Message.user(...)`：
 
-- `phase_complete`：把已完成阶段的产物与结论收拢进摘要，`next_work` 写入 `## Next Move`，`preserve` 列出的内容必须保留。
-- `topic_switch`：把旧话题压缩到只剩必要背景，突出 `next_work` 与 `preserve`。
+- **独占步骤（`focusMode = "full"`）**：
+  - `phase_complete`：把已完成阶段的产物与结论收拢进摘要，`next_work` 写入 `## Next Move`，`preserve` 列出的内容必须保留。
+  - `topic_switch`：把旧话题压缩到只剩必要背景，突出 `next_work` 与 `preserve`。
+- **并发步骤（同 step 存在其他成功工具）**：`completed` / `next_work` 写于并发工具执行之前，注入进 `## Next Move` 会把过时叙事固化进 checkpoint，因此一律丢弃，改由摘要器直接基于落库后的真实历史归纳进度与下一步：
+  - 若有 `preserve`（`focusMode = "preserve_only"`）：仅保留 `preserve` 清单（`topic_switch` 同时附带一句不含过期叙事的切换压缩提示）。
+  - 若无 `preserve`：`topic_switch` 仅保留切换压缩轻提示（`focusMode = "topic_only"`）；`phase_complete` 直接跳过追加焦点消息（`focusMode = "none"`）。
 
 `event.system` 一律不改，使压缩摘要请求与该 step 的前缀一致，命中缓存。
 
 ## 7. 边界场景
 
-1. `[suggest_compaction, shell]` 且 `shell` 报错：step 屏障落库错误输出，门控 2 驳回，模型保留完整错误继续修。
-2. Step N 期间用户 steer：先压缩，再把 steer 消息 promote 到新 checkpoint 之上。
-3. subagent 完成最后阶段直接收尾：进入 `BetweenTurns` → idle，不触发压缩。
-4. 插件或服务重启：冷却与 token 从活跃 epoch 重算；storage 里的建议只有在其 assistant 消息仍在该 epoch 内才生效。
+1. `[suggest_compaction, shell]` 且 `shell` 报错（包括抛出工具错误或退出码非零 / 信号终止 / 超时 / 被杀）：step 屏障落库错误输出，门控 2 驳回，模型保留完整错误继续修。
+2. `[suggest_compaction, shell]` 且 `shell` 正常完成或转后台运行：step 屏障落库结果后照常压缩，同时自动丢弃过期的 `completed`/`next_work` 叙事，仅保留 `preserve`（以及 `topic_switch` 的轻提示）。
+3. Step N 期间用户 steer：先压缩，再把 steer 消息 promote 到新 checkpoint 之上。
+4. subagent 完成最后阶段直接收尾：进入 `BetweenTurns` → idle，不触发压缩。
+5. 插件或服务重启：冷却与 token 从活跃 epoch 重算；storage 里的建议只有在其 assistant 消息仍在该 epoch 内才生效。
 
 ## 8. 已知取舍
 

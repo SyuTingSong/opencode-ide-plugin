@@ -58,7 +58,7 @@ const assistantMsg = (
     model?: GateModelRef
     tokens?: GateTokens
     error?: unknown
-    tools?: ReadonlyArray<{ id: string; name: string; status: string }>
+    tools?: ReadonlyArray<{ id: string; name: string; status: string; metadata?: Record<string, unknown> }>
   } = {},
 ): GateMessage => ({
   id,
@@ -69,7 +69,10 @@ const assistantMsg = (
     type: "tool",
     id: tool.id,
     name: tool.name,
-    state: { status: tool.status },
+    state: {
+      status: tool.status,
+      ...(tool.metadata !== undefined ? { metadata: tool.metadata } : {}),
+    },
   })),
   tokens: options.tokens,
   error: options.error,
@@ -89,7 +92,7 @@ const makeProposal = (overrides: Partial<Proposal> = {}): Proposal => ({
 const makeHistory = (
   completedCount: number,
   lastTokens: GateTokens,
-  lastTools: ReadonlyArray<{ id: string; name: string; status: string }> = [
+  lastTools: ReadonlyArray<{ id: string; name: string; status: string; metadata?: Record<string, unknown> }> = [
     { id: "call_suggest", name: TOOL_NAME, status: "completed" },
   ],
   identity: { agent?: string; model?: GateModelRef } = {},
@@ -119,7 +122,7 @@ describe("suggest-compact unit gating", () => {
         subagent: { minTokens: 100_000, minRatio: 0.2 },
         topicSwitch: { cooldownSteps: 2 },
         rejectBackoffSteps: 4,
-        requireExclusiveStep: false,
+        requireExclusiveStep: true,
       }),
     ).toEqual({
       subagent: { minTokens: 100_000, minRatio: 0.2, cooldownSteps: 8 },
@@ -127,7 +130,6 @@ describe("suggest-compact unit gating", () => {
       topicSwitch: { minTokens: 60_000, minRatio: 0.1, cooldownSteps: 2 },
       rejectBackoffSteps: 4,
       minRemainingSteps: 2,
-      requireExclusiveStep: false,
     })
   })
 
@@ -519,7 +521,7 @@ describe("suggest-compact unit gating", () => {
     ).toMatchObject({ allow: false, reason: "no_matching_measurement" })
   })
 
-  test("rejects concurrent tool failures and enforces requireExclusiveStep", () => {
+  test("rejects failed concurrent tools (including shell failure metadata) and degrades focus on succeeding concurrent tools", () => {
     const proposal = makeProposal()
 
     // Parallel tool errored.
@@ -533,42 +535,105 @@ describe("suggest-compact unit gating", () => {
         isSubagent: true,
         modelLimit: { context: 1_000_000 },
         step: 8,
-        options: { ...DEFAULTS, requireExclusiveStep: false },
+        options: DEFAULTS,
       }),
     ).toMatchObject({ allow: false, reason: "tool_failed", failedTools: ["shell"] })
 
-    // Parallel tool succeeded but requireExclusiveStep is true.
+    // Parallel shell completed at the tool layer but reported non-zero exit, signal, timeout, or kill in metadata.
+    for (const metadata of [
+      { status: "completed", exit: 1 },
+      { status: "completed", signal: "SIGKILL" },
+      { status: "completed", timeout: true },
+      { status: "completed", killed: true },
+    ]) {
+      expect(
+        evaluateGate({
+          proposal,
+          messages: makeHistory(8, tokens(250_000), [
+            { id: "call_suggest", name: TOOL_NAME, status: "completed" },
+            { id: "call_shell", name: "shell", status: "completed", metadata },
+          ]),
+          isSubagent: true,
+          modelLimit: { context: 1_000_000 },
+          step: 8,
+          options: DEFAULTS,
+        }),
+      ).toMatchObject({ allow: false, reason: "tool_failed", failedTools: ["shell"] })
+    }
+
+    // Backgrounded shell (status: "running" without failure flags) is allowed and degrades focus to preserve_only.
     expect(
       evaluateGate({
         proposal,
         messages: makeHistory(8, tokens(250_000), [
           { id: "call_suggest", name: TOOL_NAME, status: "completed" },
-          { id: "call_shell", name: "shell", status: "completed" },
+          { id: "call_shell", name: "shell", status: "completed", metadata: { status: "running", truncated: false } },
         ]),
         isSubagent: true,
         modelLimit: { context: 1_000_000 },
         step: 8,
         options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: false, reason: "concurrent_tool", concurrentTools: ["shell"] })
+    ).toMatchObject({ allow: true, focusMode: "preserve_only", concurrentTools: ["shell"] })
 
-    // Allowed when requireExclusiveStep is false and all tools completed.
+    // Succeeding parallel shell (exit 0) with preserve degrades focus to preserve_only.
     expect(
       evaluateGate({
         proposal,
         messages: makeHistory(8, tokens(250_000), [
           { id: "call_suggest", name: TOOL_NAME, status: "completed" },
-          { id: "call_shell", name: "shell", status: "completed" },
+          { id: "call_shell", name: "shell", status: "completed", metadata: { status: "completed", exit: 0 } },
         ]),
         isSubagent: true,
         modelLimit: { context: 1_000_000 },
         step: 8,
-        options: { ...DEFAULTS, requireExclusiveStep: false },
+        options: DEFAULTS,
       }),
-    ).toMatchObject({ allow: true })
+    ).toMatchObject({ allow: true, focusMode: "preserve_only", concurrentTools: ["shell"] })
+
+    // Succeeding parallel tool without preserve skips focus prompt for phase_complete and keeps topic hint for topic_switch.
+    expect(
+      evaluateGate({
+        proposal: makeProposal({ preserve: undefined }),
+        messages: makeHistory(8, tokens(250_000), [
+          { id: "call_suggest", name: TOOL_NAME, status: "completed" },
+          { id: "call_shell", name: "shell", status: "completed", metadata: { exit: 0 } },
+        ]),
+        isSubagent: true,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: true, focusMode: "none", concurrentTools: ["shell"] })
+
+    expect(
+      evaluateGate({
+        proposal: makeProposal({ kind: "topic_switch", preserve: undefined }),
+        messages: makeHistory(8, tokens(250_000), [
+          { id: "call_suggest", name: TOOL_NAME, status: "completed" },
+          { id: "call_read", name: "read", status: "completed" },
+        ]),
+        isSubagent: true,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: true, focusMode: "topic_only", concurrentTools: ["read"] })
+
+    // Exclusive step uses full focus mode.
+    expect(
+      evaluateGate({
+        proposal,
+        messages: makeHistory(8, tokens(250_000)),
+        isSubagent: true,
+        modelLimit: { context: 1_000_000 },
+        step: 8,
+        options: DEFAULTS,
+      }),
+    ).toMatchObject({ allow: true, focusMode: "full", concurrentTools: [] })
   })
 
-  test("buildFocusPrompt formats phase_complete and topic_switch prompts and caps preserve items at 10", () => {
+  test("buildFocusPrompt formats full and non-narrative prompts and caps preserve items at 10", () => {
     const many = Array.from({ length: 12 }, (_, i) => `item-${i + 1}`)
     const phase = buildFocusPrompt(makeProposal({ kind: "phase_complete", preserve: many }))
     expect(phase).toContain("Compaction focus (phase complete):")
@@ -580,6 +645,40 @@ describe("suggest-compact unit gating", () => {
     const topic = buildFocusPrompt(makeProposal({ kind: "topic_switch", preserve: undefined }))
     expect(topic).toContain("Compaction focus (topic switch):")
     expect(topic).not.toContain("Must preserve verbatim")
+
+    // Non-narrative mode drops completed/next_work while retaining preserve (and topic-switch condensation hint).
+    const phasePreserveOnly = buildFocusPrompt(makeProposal({ kind: "phase_complete", preserve: many }), {
+      narrative: false,
+    })
+    expect(phasePreserveOnly).toContain("Compaction focus (phase complete):")
+    expect(phasePreserveOnly).toContain("Must preserve verbatim")
+    expect(phasePreserveOnly).toContain("- item-10")
+    expect(phasePreserveOnly).not.toContain("- item-11")
+    expect(phasePreserveOnly).not.toContain("Implemented parser and verified unit tests")
+    expect(phasePreserveOnly).not.toContain("Integrate parser into CLI pipeline")
+    expect(phasePreserveOnly).not.toContain("## Next Move")
+
+    expect(
+      buildFocusPrompt(makeProposal({ kind: "phase_complete", preserve: undefined }), { narrative: false }),
+    ).toBeUndefined()
+
+    const topicPreserveOnly = buildFocusPrompt(makeProposal({ kind: "topic_switch", preserve: ["keep/path.ts"] }), {
+      narrative: false,
+    })
+    expect(topicPreserveOnly).toContain("Compaction focus (topic switch):")
+    expect(topicPreserveOnly).toContain("Condense the earlier topic aggressively")
+    expect(topicPreserveOnly).toContain("- keep/path.ts")
+    expect(topicPreserveOnly).not.toContain("Implemented parser and verified unit tests")
+    expect(topicPreserveOnly).not.toContain("Integrate parser into CLI pipeline")
+    expect(topicPreserveOnly).not.toContain("## Next Move")
+
+    const topicOnly = buildFocusPrompt(makeProposal({ kind: "topic_switch", preserve: undefined }), {
+      narrative: false,
+    })
+    expect(topicOnly).toContain("Compaction focus (topic switch):")
+    expect(topicOnly).toContain("Condense the earlier topic aggressively")
+    expect(topicOnly).not.toContain("Must preserve verbatim")
+    expect(topicOnly).not.toContain("Integrate parser into CLI pipeline")
   })
 })
 
@@ -714,6 +813,19 @@ const registerHelperTools = (location: Location.Ref) =>
           output: Schema.Struct({}),
           execute: () => Effect.fail(new Tool.Error({ message: "shell failed" })),
         })
+        editor.add({
+          name: "shell_exit_fail",
+          options: { codemode: false },
+          description: "Simulates a completed shell tool with non-zero exit metadata",
+          input: Schema.Struct({}),
+          output: Schema.Struct({ exitCode: Schema.Number }),
+          execute: () =>
+            Effect.succeed({
+              output: { exitCode: 1 },
+              content: "tests failed\nExit code: 1",
+              metadata: { status: "completed", exit: 1, truncated: false },
+            }),
+        })
       })
     }).pipe(Effect.provide(Layer.succeedContext(loc)))
   })
@@ -844,6 +956,7 @@ describe("suggest-compact runtime integration", () => {
         toolCallID: "call_suggest",
         kind: "phase_complete",
         profile: "primary",
+        focusMode: "full",
         isSubagent: false,
         currentTokens: 120_000,
         threshold: 100_000,
@@ -865,18 +978,17 @@ describe("suggest-compact runtime integration", () => {
     }),
   )
 
-  it.live("rejects compaction when a concurrent tool fails or runs alongside suggest_compaction", () =>
+  it.live("rejects failed concurrent tools and degrades focus to preserve-only when concurrent tools succeed", () =>
     Effect.gen(function* () {
       const created = yield* createSession()
       yield* mountPlugin(created.location, {
         primary: { minTokens: 50_000, minRatio: 0.3, cooldownSteps: 1 },
-        requireExclusiveStep: true,
         rejectBackoffSteps: 0,
       })
 
       const requests: LLMRequest[] = []
       const responses = [
-        // Step 1: parallel call with a failing tool -> must NOT compact.
+        // Step 1: parallel call with a throwing tool -> must NOT compact.
         toolCallWithUsage(
           [
             {
@@ -892,7 +1004,7 @@ describe("suggest-compact runtime integration", () => {
           ],
           150_000,
         ),
-        // Step 2: parallel call with a succeeding tool -> rejected because requireExclusiveStep is true.
+        // Step 2: parallel call with a completed shell-like non-zero exit -> must NOT compact.
         toolCallWithUsage(
           [
             {
@@ -900,15 +1012,33 @@ describe("suggest-compact runtime integration", () => {
               name: TOOL_NAME,
               input: {
                 kind: "phase_complete",
-                completed: "Fixed issue",
-                next_work: "Continue",
+                completed: "Ran failing check",
+                next_work: "Proceed",
               },
             },
-            { id: "call_echo", name: "echo", input: { text: "ok" } },
+            { id: "call_shell_fail", name: "shell_exit_fail", input: {} },
+          ],
+          155_000,
+        ),
+        // Step 3: parallel call with a succeeding tool -> compacts with preserve-only focus (no stale narrative).
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_3",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Stale completed summary before sweep",
+                next_work: "Run sweep.sh next",
+                preserve: ["keep/draft.md", "rule: preserve ID mapping"],
+              },
+            },
+            { id: "call_echo", name: "echo", input: { text: "sweep completed with 3 updated heads" } },
           ],
           160_000,
         ),
-        TestLLM.text("Recovered without premature compaction", "final-text"),
+        TestLLM.text("## Objective\n- Sweep completed; continue from updated heads", "concurrent-summary"),
+        TestLLM.textWithUsage("Continued after concurrent compaction", "final-text", 25_000),
       ]
       yield* TestLLM.Test.use((llm) =>
         llm.serve((request) => {
@@ -918,19 +1048,89 @@ describe("suggest-compact runtime integration", () => {
       )
 
       const sessions = yield* Session.Service
-      yield* sessions.prompt({ sessionID: created.session.id, text: "Test concurrent races" })
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Test concurrent tools" })
       yield* sessions.wait(created.session.id)
 
-      expect(requests).toHaveLength(3)
-      const activeContext = yield* sessions.context(created.session.id)
-      expect(activeContext.some((message) => message.type === "compaction")).toBe(false)
+      expect(requests).toHaveLength(5)
       expect(JSON.stringify(requests[1].messages)).toContain("shell failed")
+      expect(JSON.stringify(requests[2].messages)).toContain("Exit code: 1")
+
+      // Request 3 is the compaction request after step 3: includes settled sibling output and preserve,
+      // but excludes the stale completed/next_work narrative from the focus prompt.
+      const compactionTexts = userTexts(requests[3])
+      expect(JSON.stringify(requests[3].messages)).toContain("sweep completed with 3 updated heads")
+      expect(compactionTexts.some((text) => text.includes("Must preserve verbatim"))).toBe(true)
+      expect(compactionTexts.some((text) => text.includes("keep/draft.md"))).toBe(true)
+      expect(compactionTexts.some((text) => text.includes("Stale completed summary before sweep"))).toBe(false)
+      expect(compactionTexts.some((text) => text.includes("Run sweep.sh next"))).toBe(false)
+
+      const activeContext = yield* sessions.context(created.session.id)
+      expect(activeContext.some((message) => message.type === "compaction")).toBe(true)
 
       const rejected = sessionLogs(created.session.id).filter((item) => item.event === "suggest_compact.gate_rejected")
       expect(rejected.map((item) => item.fields)).toMatchObject([
         { toolCallID: "call_suggest_1", reason: "tool_failed", failedTools: "boom" },
-        { toolCallID: "call_suggest_2", reason: "concurrent_tool", concurrentTools: "echo" },
+        { toolCallID: "call_suggest_2", reason: "tool_failed", failedTools: "shell_exit_fail" },
       ])
+      expect(
+        sessionLogs(created.session.id).find((item) => item.event === "suggest_compact.gate_allowed")?.fields,
+      ).toMatchObject({
+        toolCallID: "call_suggest_3",
+        focusMode: "preserve_only",
+        concurrentTools: "echo",
+      })
+    }),
+  )
+
+  it.live("skips appending a focus message when a concurrent phase_complete proposal has no preserve items", () =>
+    Effect.gen(function* () {
+      const created = yield* createSession()
+      yield* mountPlugin(created.location, {
+        primary: { minTokens: 50_000, minRatio: 0.3, cooldownSteps: 1 },
+      })
+
+      const requests: LLMRequest[] = []
+      const responses = [
+        toolCallWithUsage(
+          [
+            {
+              id: "call_suggest_no_preserve",
+              name: TOOL_NAME,
+              input: {
+                kind: "phase_complete",
+                completed: "Stale completed text",
+                next_work: "Stale next move",
+              },
+            },
+            { id: "call_echo", name: "echo", input: { text: "sibling output" } },
+          ],
+          160_000,
+        ),
+        TestLLM.text("## Objective\n- Summarized directly from history", "summary-no-focus"),
+        TestLLM.textWithUsage("Done", "final-no-focus", 20_000),
+      ]
+      yield* TestLLM.Test.use((llm) =>
+        llm.serve((request) => {
+          requests.push(request)
+          return responses.shift() ?? TestLLM.text("Unexpected", "unexpected")
+        }),
+      )
+
+      const sessions = yield* Session.Service
+      yield* sessions.prompt({ sessionID: created.session.id, text: "Test concurrent without preserve" })
+      yield* sessions.wait(created.session.id)
+
+      expect(requests).toHaveLength(3)
+      const compactionTexts = userTexts(requests[1])
+      expect(compactionTexts.some((text) => text.includes("Compaction focus"))).toBe(false)
+      expect(compactionTexts.at(-1)).toContain("## Objective")
+      expect(
+        sessionLogs(created.session.id).find((item) => item.event === "suggest_compact.gate_allowed")?.fields,
+      ).toMatchObject({
+        toolCallID: "call_suggest_no_preserve",
+        focusMode: "none",
+        concurrentTools: "echo",
+      })
     }),
   )
 
@@ -1053,7 +1253,6 @@ describe("suggest-compact runtime integration", () => {
       // Mount a fresh plugin instance with empty in-memory maps.
       yield* mountPlugin(created.location, {
         topicSwitch: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
-        requireExclusiveStep: false,
       })
 
       const requests: LLMRequest[] = []
@@ -1088,7 +1287,6 @@ describe("suggest-compact runtime integration", () => {
 
       yield* mountPlugin(created.location, {
         primary: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
-        requireExclusiveStep: true,
       })
 
       const retryable = new AIError({
@@ -1155,7 +1353,6 @@ describe("suggest-compact runtime integration", () => {
 
       yield* mountPlugin(created.location, {
         topicSwitch: { minTokens: 50_000, minRatio: 0.1, cooldownSteps: 1 },
-        requireExclusiveStep: false,
       })
 
       const requests: LLMRequest[] = []
